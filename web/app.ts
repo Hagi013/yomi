@@ -364,7 +364,7 @@ function toast(s: string) {
 }
 
 /* ───────── 操作 ───────── */
-document.addEventListener('click', (e) => {
+function onClick(e: Event) {
   const t = e.target as HTMLElement, b = t.closest<HTMLElement>('[data-act]');
   if (!b) {
     const line = t.closest<HTMLElement>('.ln');
@@ -391,7 +391,9 @@ document.addEventListener('click', (e) => {
       S!.refs = undefined;
       return drawSheet(true);
   }
-});
+}
+// document にまとめて付けると、WebKit（iPhone のブラウザ）が、ボタン以外へのタップをクリックとみなさないことがある
+for (const el of [bar, main, sheet]) el.addEventListener('click', onClick);
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') closeSheet();
 });
