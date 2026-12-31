@@ -200,9 +200,10 @@ CREATE TABLE visit (
 | `POST /api/repos` | URLを受け取り、取り込みを始める |
 | `GET /api/repos/:id` | 状態と、失敗の理由 |
 | `GET /api/repos/:id/tree` | ファイル一覧 |
+| `GET /api/repos/:id/file?path` | 行ごとの幅（高さの見積もり用）と、関数などの範囲 |
 | `GET /api/repos/:id/code?path&from&to` | コードと、各行のタップできる名前（最大400行） |
 | `GET /api/repos/:id/def?path&line&col` | 定義の候補 |
-| `GET /api/repos/:id/refs?symbol&cursor` | 使用箇所。ファイルと関数でまとめる |
+| `GET /api/repos/:id/refs?symbol&near&cursor` | 使用箇所。行ごとに1件、60件ずつ。読んでいるファイル（near）を先に出す |
 | `GET /api/repos/:id/search?q&type` | `file` / `symbol` / `text` |
 | `POST /api/predictions`、`PATCH /api/predictions/:id` | 予想と判定 |
 | `POST /api/notes`、`PATCH /api/notes/:id` | メモ |
@@ -222,12 +223,11 @@ CREATE TABLE visit (
 
 ```
 < 戻る   tcp.rs                 [探す]
-impl Socket > process
+impl Socket > process    2033 / 10633
 ----------------------------------------
-2033  self.set_state(
-        State::SynReceived);
-2034  self.timer
-        .set_for_idle(...);
+  self.set_state(State::SynReceived);
+  self.timer.set_for_idle(cx.now(),
+    self.keep_alive);
 ----------------------------------------
  set_state                  (タップで開く)
  fn set_state(&mut self,
@@ -239,9 +239,12 @@ impl Socket > process
 
 - 名前をタップするとシートが開き、署名と説明が出る。名前以外の場所なら、その行の名前をボタンで並べる。
 - 「定義へ」で移動し、元の位置は戻る道に積む。戻ると、スクロール位置も元に戻る。
-- 長い行は字下げを保って折り返す。横スクロールはなし。
+- 長い行は字下げを保って折り返す。横スクロールはなし。`::` や `(`、`.` の切れ目で折り、名前の途中では折らない。
+- 狭い画面では、字下げの幅を半分に詰める。行番号は行の横に置かず、上の帯に出す。どちらもコードの幅をかせぐため。
+- 索引にないファイルでは、行を押したときに理由を伝える。
 - 上に、いまいる `impl` と関数を固定表示する。
-- コードは200行ずつ、近づいたら読み込む。古いブラウザでも動くよう `IntersectionObserver` を使い、`content-visibility` には頼らない。
+- コードは200行ずつ、近づいたら読み込む。古いブラウザでも動くよう、`content-visibility` には頼らない。遠くなった行は捨て、上の高さが変わっても、見ている行は動かさない。
+- 戻る道はブラウザの履歴に載せる。画面の端からのスワイプでも戻れる。
 
 **記録の画面**：未判定の予想、外れ、疑問、改善案で絞り込む。タップするとその行へ飛ぶ。
 
@@ -264,10 +267,10 @@ impl Socket > process
 - [x] `build.rs` が失敗する・終わらないリポジトリでも、止まらずに読める状態になる
 
 **読む**
-- [ ] 定義、使用箇所、戻るを10回続けても、最初の行とスクロール位置に戻れる
-- [ ] 「定義へ」を押してから表示まで、Tailscale経由で95%が500ミリ秒以内
-- [ ] `src/socket/tcp.rs`（10,633行）の末尾まで、引っかからずに読める
-- [ ] 日本語や絵文字を含む行でも、タップした名前がずれない
+- [x] 定義、使用箇所、戻るを10回続けても、最初の行とスクロール位置に戻れる
+- [ ] 「定義へ」を押してから表示まで、Tailscale経由で95%が500ミリ秒以内（模擬では240回すべて260ミリ秒以内。往復60ミリ秒、CPU 4分の1）
+- [ ] `src/socket/tcp.rs`（10,633行）の末尾まで、引っかからずに読める（ブラウザでは確認済み。実機の感触は未確認）
+- [x] 日本語や絵文字を含む行でも、タップした名前がずれない
 
 **予想とメモ**
 - [ ] 予想を始めてから飛ぶまで、文字入力を除いて4タップ以内

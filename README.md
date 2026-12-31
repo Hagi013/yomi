@@ -2,7 +2,7 @@
 
 スマホでOSSのコードを歩き回り、予想しながら読んで、理解を育てる個人用ツール。
 
-設計は [docs/DESIGN.md](docs/DESIGN.md)。いまは1段階目（取り込みと索引）まで。読む画面はまだない。
+設計は [docs/DESIGN.md](docs/DESIGN.md)。いまは2段階目（読む画面とジャンプ）まで。予想とメモ、検索はまだない。
 
 ## 準備
 
@@ -12,6 +12,7 @@
 
 ```sh
 npm install
+npm run build     # 画面を作る（更新したときも）
 npm run image     # 索引用のイメージを作る（最初の1回と、container/ を変えたとき）
 ```
 
@@ -21,12 +22,22 @@ npm run image     # 索引用のイメージを作る（最初の1回と、conta
 npm run add -- smoltcp-rs/smoltcp        # 取り込んで索引を作る
 npm run add -- smoltcp-rs/smoltcp --force  # 同じコミットのまま、索引だけ作り直す
 npm run list
+npm start                                # http://127.0.0.1:8790
 npm run coverage -- smoltcp-rs/smoltcp   # 定義につながる名前の割合
+```
+
+### スマホで開く
+
+サーバーは自分のマシンの中だけで待ち受ける。Tailscale で、自分の端末だけに公開する。
+
+```sh
+tailscale serve --bg 8790                 # 表示された https の URL を開く
+tailscale serve --bg --https=8443 8790    # 443 をほかで使っているとき
 ```
 
 データは `data/` に入る（`YOMI_DATA` で変更可）。`data/index/` は消しても作り直せる。`data/yomi.db` は消さない。
 
-コンテナの上限は `YOMI_MEMORY`（標準 `6g`）と `YOMI_CPUS`（標準 `2`）で変えられる。
+ポートは `PORT` で変えられる。コンテナの上限は `YOMI_MEMORY`（標準 `6g`）と `YOMI_CPUS`（標準 `2`）で変えられる。
 
 ## 安全について
 
@@ -39,5 +50,6 @@ npm run coverage -- smoltcp-rs/smoltcp   # 定義につながる名前の割合
 ```sh
 npm run typecheck
 npm test
+npm run test:ui       # スマホの幅で画面を動かす。Chrome が要る
 npm run test:docker   # 隔離の試験。取り込んだコード自身に、外へ出られるか試させる
 ```
