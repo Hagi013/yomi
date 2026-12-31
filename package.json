@@ -1,0 +1,28 @@
+{
+  "name": "yomi",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "image": "docker build -t yomi-indexer container",
+    "add": "tsx src/cli.ts add",
+    "list": "tsx src/cli.ts list",
+    "coverage": "tsx src/cli.ts coverage",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --exclude 'test/**/*.docker.test.ts'",
+    "test:docker": "vitest run .docker.test.ts"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "protobufjs": "^8.8.1",
+    "tsx": "^4.23.18"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
