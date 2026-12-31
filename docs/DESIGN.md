@@ -1,0 +1,297 @@
+# yomi v0.1 設計書
+
+スマホでOSSのコードを歩き回り、予想しながら読んで、理解を育てる個人用ツール。
+
+## 1. 目的と範囲
+
+中心の流れは「読む → 予想する → 飛んで確かめる → 外れた理由を残す」。
+
+**v0.1で作る**
+- GitHubの公開リポジトリの取り込み（コミットを固定）
+- ファイル一覧、ファイル名・シンボル名の検索、全文検索
+- 定義へのジャンプ、使用箇所の一覧、来た道を戻る
+- 予想（自信・判定・根拠の行・外れた理由）とメモ
+
+**v0.1で作らない**
+- AIの機能すべて（v0.2以降）
+- PR・Issueの表示、図
+- 固定したコミットの更新、非公開リポジトリ、複数ユーザー、オフラインでの閲覧
+- Rust以外の正確なジャンプ（文字一致での代用はする）
+
+**設計の原則**
+1. ジャンプは待たせない。予想を強制しない。
+2. 間違った場所へ黙って飛ばさない。候補が複数なら並べ、推定なら「推定」と出す。
+3. 取り込んだリポジトリは信用しない。
+
+## 2. 確かめたこと（2026-12-31）
+
+rust-analyzer 0.3.3170（2026-12-28版）、Rust 1.100.1、2コア・メモリ7GBのLinux（aarch64）で、下の「隔離」の条件のまま実測した。
+
+| | smoltcp | tokio |
+|---|---|---|
+| Rustの行数（全体） | 約6.2万 | 約19.8万 |
+| 取り込み全体 | 約22秒 | 約44秒 |
+| 索引DB | 8.5MB | 22MB |
+
+最大メモリは、隔離せず標準の機能だけで試したとき、smoltcpが約1.35GB、tokioが約2.2GB。
+
+本体コード（テスト以外）に出てくる名前のうち、定義そのものを除いた内訳（`npm run coverage`）：
+
+| | smoltcp | tokio |
+|---|---|---|
+| リポジトリ内の定義へ飛べる | 75% | 45% |
+| 標準ライブラリ・外部クレート | 22% | 32% |
+| 索引にない | 3% | 23% |
+
+tokioで索引にないのは、マクロの中、Windows専用、`tokio_unstable` のコード。
+
+> 最初の調査では、索引に一度も現れないファイルを数え漏らし、「索引にない」を実際より小さく見積もっていた（smoltcp 6%、tokio 15%）。同じ条件で数え直すと15%と24%。その後、機能をすべて有効にして上の値になった。
+
+**設計を左右した発見**
+
+1. **標準ライブラリのソース（rust-src）が必須。** ないと型推論が崩れ、索引にない名前が約6倍に増える（smoltcp）。エラーにはならないので、気づきにくい。
+2. **機能（feature）はすべて有効にする。** 標準で無効な機能のファイルは、丸ごと索引から抜ける。smoltcpでは全体の12.8%が2.5%に減った。
+3. **設定ではビルドスクリプトの実行を止められない。** `cargo.buildScripts.enable` と `procMacro.enable` を `false` にしても `build.rs` は動いた。`scip` サブコマンドの実装で有効に固定されている。隔離は必須。
+4. **依存を先に取得しておけば、通信を切った状態で索引を作れる。** 標準ライブラリの依存も要る。
+5. `tcp.rs` は1万行を超える。ファイル全体を一度に描画しない。
+
+**まだ確かめていないこと**
+- 自宅マシン（とくにDocker Desktop）での動作
+- iPhone実機での表示と操作感
+
+## 3. 構成
+
+```
+スマホ (PWA)
+   |  Tailscale
+自宅マシン
+   server (Node/TypeScript)
+     |-- repos/   git の bare clone（表示するコードの出どころ）
+     |-- yomi.db  予想・メモ・閲覧履歴（消してはいけない）
+     |-- index/   コミットごとの索引 .db（作り直せる）
+     `-- 索引ジョブ --> 使い捨てコンテナ
+```
+
+- 言語はTypeScript。サーバーは `127.0.0.1` だけで待ち受け、`tailscale serve` で自分の端末に公開する。
+- SQLiteは `better-sqlite3` を使う。索引と予想・メモは別ファイルにし、索引だけを消して作り直せるようにする。
+- 表示するコードは必ず `git show <sha>:<path>` から読む。コンテナが書き換えたファイルは表示しない。
+- keikoとは別リポジトリにする。文字一致の定義検索（`server/repo.ts` の `defs`）だけ、写して使う。
+
+## 4. 取り込みと索引
+
+状態は `cloning → fetching → indexing → ready`。索引に失敗したら `fallback` とし、読むことはできるようにする。
+
+1. **clone**：ホストで bare clone（履歴なし）し、既定ブランチの先頭のSHAに固定する。フックやサブモジュールは動かさず、自分の認証情報も使わない。履歴はv0.2で足す。
+2. **作業用コピー**：`git archive <sha>` を、ジョブ専用の一時ボリュームに展開する。`.gitattributes` での除外や変換は無効にする。
+3. **依存の取得**（コンテナ、決めた宛先だけ通信可）：`cargo fetch`。標準ライブラリの依存も取る
+4. **索引作り**（コンテナ、通信なし）：`rust-analyzer scip`。機能はすべて有効にする
+5. **変換**（ホスト）：SCIPを読んで索引DBに入れ、一時ボリュームを消す。
+
+**コンテナの条件**（3と4の両方）
+- 一般ユーザーで実行し、`--cap-drop=ALL`、`--security-opt=no-new-privileges`、`--read-only` を付ける
+- 渡すのは一時ボリュームだけ。ホームディレクトリ、SSH鍵、GitHubのトークン、Claudeの認証情報、Dockerのソケットは渡さない
+- 4では `--network=none` と `CARGO_NET_OFFLINE=true`
+- 上限：メモリ6GB、CPU 2、プロセス数512、20分
+- `RUSTUP_TOOLCHAIN` を固定し、リポジトリの `rust-toolchain.toml` を無視させる
+- イメージにはRust、rust-src、rust-analyzerを版を固定して入れる。起動時にrust-srcの有無を確かめ、なければ失敗にする
+
+3でも、リポジトリのコードが動く余地が残る（`.cargo/config.toml` でrustcを差し替えられるため）。そこで3のコンテナは外に出られないネットワークに置き、出口を小さなプロキシ（`container/egress.rs`）1つにする。通すのは `index.crates.io`、`static.crates.io`、`github.com` の443番だけ。ホスト自身や自宅LANには届かない（Docker 28以降の `gateway_mode_ipv4=isolated` を使う）。
+
+制限の一覧は `src/sandbox.ts` が正。破れないことは `test/sandbox.docker.test.ts` で確かめる。
+
+**変換の注意**
+- 出力も信用しない。500MBを超えるもの、固定したコミットにないパス、範囲外の行は捨てる。
+- 位置は `range`（3要素か4要素）と `typed_range` の両方を読む。今のrust-analyzerは前者だけを出す。
+- 桁はUTF-8のバイト位置で来る。取り込み時にUTF-16の位置へ変換する。
+- `local 12` のようなシンボルはファイル内だけで有効。ファイルのパスを前に付けて区別する。
+- 同じシンボルに定義が複数あることがある（同じ型への複数の `From` 実装など）。1件に絞らず、候補を並べる。
+
+## 5. データ構造
+
+索引DB（`index/<owner>/<repo>/<sha>.db`）
+
+```sql
+CREATE TABLE file (
+  id INTEGER PRIMARY KEY,
+  path TEXT NOT NULL UNIQUE,
+  lines INTEGER NOT NULL
+);
+CREATE TABLE symbol (
+  id INTEGER PRIMARY KEY,
+  key TEXT NOT NULL UNIQUE,       -- SCIPのシンボル。localはパスを前に付ける
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  signature TEXT NOT NULL DEFAULT '',
+  doc TEXT NOT NULL DEFAULT '',
+  external TEXT                   -- リポジトリ外ならクレート名
+);
+CREATE TABLE occurrence (
+  file_id INTEGER NOT NULL REFERENCES file(id),
+  line INTEGER NOT NULL,          -- 1始まり
+  col INTEGER NOT NULL,           -- 0始まり、UTF-16
+  end_col INTEGER NOT NULL,
+  symbol_id INTEGER NOT NULL REFERENCES symbol(id),
+  is_def INTEGER NOT NULL,
+  body_from INTEGER,              -- 定義全体の範囲（定義のときだけ）
+  body_to INTEGER
+);
+CREATE INDEX occ_pos ON occurrence(file_id, line);
+CREATE INDEX occ_sym ON occurrence(symbol_id, is_def);
+CREATE INDEX sym_name ON symbol(name);
+```
+
+本体DB（`yomi.db`）
+
+```sql
+CREATE TABLE repo (
+  id INTEGER PRIMARY KEY,
+  slug TEXT NOT NULL,             -- smoltcp-rs/smoltcp
+  sha TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('cloning','fetching','indexing','ready','fallback','failed')),
+  error TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (slug, sha)
+);
+-- コードの1か所。後でコミットを更新しても付け直せるよう、行の本文も持つ
+CREATE TABLE anchor (
+  id INTEGER PRIMARY KEY,
+  repo_id INTEGER NOT NULL REFERENCES repo(id),
+  path TEXT NOT NULL,
+  line INTEGER NOT NULL,
+  symbol_key TEXT,
+  line_text TEXT NOT NULL
+);
+CREATE TABLE prediction (
+  id INTEGER PRIMARY KEY,
+  anchor_id INTEGER NOT NULL REFERENCES anchor(id),
+  target_key TEXT,                -- 予想の対象になったシンボル
+  kind TEXT NOT NULL CHECK (kind IN ('what','why','break')),
+  body TEXT NOT NULL,
+  confidence TEXT NOT NULL CHECK (confidence IN ('high','mid','low')),
+  verdict TEXT CHECK (verdict IN ('hit','partial','miss','dropped')),
+  evidence_id INTEGER REFERENCES anchor(id),
+  lesson TEXT,                    -- 外れた理由
+  created_at TEXT NOT NULL,
+  judged_at TEXT,
+  CHECK (verdict IS NULL OR verdict = 'dropped' OR evidence_id IS NOT NULL)
+);
+CREATE TABLE note (
+  id INTEGER PRIMARY KEY,
+  anchor_id INTEGER NOT NULL REFERENCES anchor(id),
+  kind TEXT NOT NULL CHECK (kind IN ('got','question','improve')),
+  body TEXT NOT NULL DEFAULT '',
+  resolved_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE visit (
+  id INTEGER PRIMARY KEY,
+  repo_id INTEGER NOT NULL REFERENCES repo(id),
+  path TEXT NOT NULL,
+  line INTEGER NOT NULL,
+  via TEXT NOT NULL CHECK (via IN ('def','ref','search','tree','back','resume')),
+  at TEXT NOT NULL
+);
+```
+
+## 6. API
+
+| | 内容 |
+|---|---|
+| `POST /api/repos` | URLを受け取り、取り込みを始める |
+| `GET /api/repos/:id` | 状態と、失敗の理由 |
+| `GET /api/repos/:id/tree` | ファイル一覧 |
+| `GET /api/repos/:id/code?path&from&to` | コードと、各行のタップできる名前（最大400行） |
+| `GET /api/repos/:id/def?path&line&col` | 定義の候補 |
+| `GET /api/repos/:id/refs?symbol&cursor` | 使用箇所。ファイルと関数でまとめる |
+| `GET /api/repos/:id/search?q&type` | `file` / `symbol` / `text` |
+| `POST /api/predictions`、`PATCH /api/predictions/:id` | 予想と判定 |
+| `POST /api/notes`、`PATCH /api/notes/:id` | メモ |
+| `GET /api/repos/:id/log?filter` | 予想とメモの一覧 |
+
+定義の答え方は4種類に分ける。
+- `exact`：索引で見つかった（複数なら全部返す）
+- `guess`：文字一致で見つけた。画面に「推定」と出す
+- `external`：リポジトリの外。クレート名と、公式ドキュメントへのリンクを出す
+- `none`：見つからない
+
+## 7. 画面
+
+**入口**：前回の続き、リポジトリ一覧、URLの追加。開いたら1タップで続きに戻れる。
+
+**読む画面**
+
+```
+< 戻る   tcp.rs                 [探す]
+impl Socket > process
+----------------------------------------
+2033  self.set_state(
+        State::SynReceived);
+2034  self.timer
+        .set_for_idle(...);
+----------------------------------------
+ set_state                  (タップで開く)
+ fn set_state(&mut self,
+              state: State)
+ [定義へ]  [使用箇所 23]
+ [予想する]  [メモ]
+----------------------------------------
+```
+
+- 名前をタップするとシートが開き、署名と説明が出る。名前以外の場所なら、その行の名前をボタンで並べる。
+- 「定義へ」で移動し、元の位置は戻る道に積む。戻ると、スクロール位置も元に戻る。
+- 長い行は字下げを保って折り返す。横スクロールはなし。
+- 上に、いまいる `impl` と関数を固定表示する。
+- コードは200行ずつ、近づいたら読み込む。古いブラウザでも動くよう `IntersectionObserver` を使い、`content-visibility` には頼らない。
+
+**記録の画面**：未判定の予想、外れ、疑問、改善案で絞り込む。タップするとその行へ飛ぶ。
+
+## 8. 予想の流れ
+
+1. シートの「予想する」で、型を1つ選ぶ：**何をする？／なぜここで？／ないと何が壊れる？**
+2. 一言と自信（高・中・低）を入れて「飛ぶ」。定義へ移動する。
+3. 判定するまで、画面の下に予想が残る。別の場所へ移動しても消えない。
+4. 根拠になった行をタップし、「当たり・一部・外れ」を選ぶ。**根拠の行がないと判定できない**。自己採点が甘くなるのを防ぐため。
+5. 一部か外れなら「何を勘違いしていた？」を一言残す（空でもよい）。
+
+- 同時に開ける予想は1つ。新しく始めるときは、前の予想を後回しにするか、取り下げる。
+- 正解率は大きく出さない。当てやすい予想ばかりになるのを避ける。目立たせるのは「自信が高かったのに外れた」もの。
+
+## 9. 完了条件
+
+**索引**（smoltcp、`e560112220f1f78fd254abddd433ced7b3fb6259`）
+- [x] 本体コードの名前のうち、索引にないものが6%以下（実測2.5%。索引にないファイルの名前も数える）
+- [x] 索引用コンテナから、外部への通信とホストのホームの読み取りができないことをテストで確認
+- [x] `build.rs` が失敗する・終わらないリポジトリでも、止まらずに読める状態になる
+
+**読む**
+- [ ] 定義、使用箇所、戻るを10回続けても、最初の行とスクロール位置に戻れる
+- [ ] 「定義へ」を押してから表示まで、Tailscale経由で95%が500ミリ秒以内
+- [ ] `src/socket/tcp.rs`（10,633行）の末尾まで、引っかからずに読める
+- [ ] 日本語や絵文字を含む行でも、タップした名前がずれない
+
+**予想とメモ**
+- [ ] 予想を始めてから飛ぶまで、文字入力を除いて4タップ以内
+- [ ] サーバーを再起動しても、索引を作り直しても、予想とメモが残る
+
+**使ってみての判断（2週間後）**
+- 続ける：判定した予想が10件以上あり、外れを1回以上見返した
+- 見直す：読んではいるが予想を使っていない → 予想の入り口を作り直す
+- やめる：週に2回も開いていない
+
+## 10. 実装の順番
+
+| PR | 内容 |
+|---|---|
+| 1 | 取り込み、コンテナでの索引、SQLiteへの変換、解決率を測るコマンド |
+| 2 | 読む画面、ジャンプ、使用箇所、戻る |
+| 3 | 予想とメモ、記録の画面 |
+| 4 | 検索、文字一致での代用、入口の画面 |
+
+各PRには、テストの結果と、幅390pxで実際に動かしたスクリーンショットを付ける。PR 1で索引の完了条件を満たせなければ、2に進む前に設計を見直す。
+
+## 11. 後の版
+
+- **v0.2**：Claudeが予想に反論する。行 → コミット → PR → 議論をたどる
+- **v0.3**：図。矢印ごとに根拠の行を持たせ、自分で並べた後に差分を見せる
+- **v0.4**：Issueを部品ごとに集めた現状の地図
+- **未定**：Goの対応、外れた予想をkeikoの復習に送る、コミットの更新とメモの付け直し
