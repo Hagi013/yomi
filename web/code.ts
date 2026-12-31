@@ -35,6 +35,8 @@ export class CodeView {
     private readonly barH: () => number,
     private readonly onMove: (line: number) => void,
     private readonly onError: (e: unknown) => void,
+    /** 行の下に開いたセクション。行を捨てて描き直しても、同じものを戻す */
+    private readonly inserts: Map<number, HTMLElement[]>,
   ) {
     this.el.className = 'code';
     for (let a = 1; a <= file.widths.length; a += CHUNK) {
@@ -69,20 +71,43 @@ export class CodeView {
     // 待っている間に、別の行へ向かっていたら何もしない
     if (this.dead || this.goal !== goal) return;
     const row = this.row(line);
-    if (row) scrollTo(0, scrollY + row.getBoundingClientRect().top - at.top);
+    // セクションの途中を見ていたのに、読み込み直してセクションが消えていたら、行そのものを出す
+    const y = at.top < 0 && !this.inserts.has(line) ? this.barH() : at.top;
+    if (row) scrollTo(0, scrollY + row.getBoundingClientRect().top - y);
     this.goal = [];
     this.tick();
   }
 
   spot(): Spot {
-    const row = this.topRow();
-    return row ? { line: Number(row.dataset.l), top: row.getBoundingClientRect().top } : { line: 1, top: this.barH() };
+    const at = this.topRow(), row = at?.dataset.l ? at : at && this.row(this.lineOf(at));
+    return row ? { line: this.lineOf(row), top: row.getBoundingClientRect().top } : { line: 1, top: this.barH() };
+  }
+
+  insert(line: number, el: HTMLElement) {
+    const list = this.inserts.get(line) ?? [];
+    this.inserts.set(line, list);
+    (list.at(-1) ?? this.row(line))?.after(el);
+    list.push(el);
+  }
+
+  remove(line: number, el: HTMLElement) {
+    const list = (this.inserts.get(line) ?? []).filter((x) => x !== el);
+    if (list.length) this.inserts.set(line, list);
+    else this.inserts.delete(line);
+    el.remove();
   }
 
   mark(line: number) {
     this.hit = line;
-    this.el.querySelectorAll('.hit').forEach((n) => n.classList.remove('hit'));
+    this.el.querySelectorAll('.hit[data-l]').forEach((n) => n.classList.remove('hit'));
     this.row(line)?.classList.add('hit');
+  }
+
+  /** 並びの中の要素が、どの行か（セクションなら、開いた元の行） */
+  private lineOf(el: Element): number {
+    let e: Element | null = el;
+    while (e && !(e as HTMLElement).dataset.l) e = e.previousElementSibling;
+    return Number((e as HTMLElement | null)?.dataset.l ?? 1);
   }
 
   row(line: number): HTMLElement | null {
@@ -133,7 +158,8 @@ export class CodeView {
     return null;
   }
 
-  private keep(change: () => void) {
+  /** 見ている行を動かさずに、中身を変える */
+  steady(change: () => void) {
     const row = this.topRow(), before = row?.getBoundingClientRect().top;
     change();
     if (!row || !row.isConnected) return;
@@ -153,10 +179,11 @@ export class CodeView {
       throw e;
     }
     if (this.dead) return;
-    this.keep(() => {
+    this.steady(() => {
       p.el.innerHTML = c.lines.map((l, i) => lineHTML(l.text, l.marks, c.from + i)).join('');
       p.el.style.height = '';
       p.state = 'ready';
+      for (const [n, els] of this.inserts) if (n >= p.from && n <= p.to) this.row(n)?.after(...els);
     });
     if (this.hit >= p.from && this.hit <= p.to) this.row(this.hit)?.classList.add('hit');
   }
@@ -189,7 +216,7 @@ export class CodeView {
   private moved() {
     // Safari は位置を整数に丸めるので、行の境目ではなく、少し中を見る
     const row = this.topRow(Math.min(scrollY, (innerHeight - this.barH()) * 0.25 + 6)) ?? this.topRow();
-    if (row) this.onMove(Number(row.dataset.l));
+    if (row) this.onMove(this.lineOf(row));
   }
 
   private resize = () => {
@@ -207,7 +234,8 @@ const HANG = 2;
 const breaks = (s: string) =>
   s.split(/(->|=>|::|[([{](?![)\]}])|\.(?=[A-Za-z_]))/).map((t, i) => (i % 2 === 0 ? esc(t) : t === '.' ? '<wbr>.' : t[1] === '>' ? `<u>${esc(t)}</u>` : `${t}<wbr>`)).join('');
 
-function lineHTML(text: string, marks: Mark[], n: number): string {
+/** key は行番号を入れる属性。セクションの中の行は s にして、本文の行と区別する */
+export function lineHTML(text: string, marks: Mark[], n: number, key: 'l' | 's' = 'l'): string {
   // 字下げは空白ではなく余白で出す。空白のままだと、長い行が字下げの直後で折れてしまう
   const lead = /^\s*/.exec(text)![0];
   let h = '', at = lead.length;
@@ -217,5 +245,5 @@ function lineHTML(text: string, marks: Mark[], n: number): string {
     h += breaks(text.slice(at, a)) + (name ? `<b class="${cls}" data-c="${a}">${esc(t)}</b>` : `<i class="${cls}">${breaks(t)}</i>`);
     at = z;
   }
-  return `<div class="ln" data-l="${n}" style="--i:${lead.replace(/\t/g, '    ').length}">${h + breaks(text.slice(at)) || ' '}</div>`;
+  return `<div class="ln" data-${key}="${n}" style="--i:${lead.replace(/\t/g, '    ').length}">${h + breaks(text.slice(at)) || ' '}</div>`;
 }

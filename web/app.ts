@@ -1,5 +1,6 @@
 import type { CodeRes, DefItem, DefRes, FileRes, Place, RefsRes, RepoRes, TreeRes } from '../src/types.ts';
 import { CodeView, esc, type Spot } from './code.ts';
+import { firstRange, Section, sectionOf, type Target } from './section.ts';
 
 const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector<T>(s)!;
 const bar = $('#bar'), main = $('#main'), sheet = $('#sheet');
@@ -93,6 +94,22 @@ async function repoOf(slug: string): Promise<RepoRes> {
 }
 
 let shown: { repo: RepoRes; path: string } | null = null;
+/** ファイルごとの、行の下に開いたセクション。別のファイルへ行って戻っても残す */
+const opened = new Map<string, Map<number, HTMLElement[]>>();
+
+/** 先に読んでおいたコードを使い回す */
+const codes = new Map<string, Promise<CodeRes>>();
+function code(repo: number, path: string, from: number, to: number): Promise<CodeRes> {
+  const k = `${repo}:${path}:${from}:${to}`;
+  let p = codes.get(k);
+  if (!p) {
+    p = get<CodeRes>(`/repos/${repo}/code`, { path, from, to });
+    codes.set(k, p);
+    p.catch(() => codes.delete(k));
+    if (codes.size > 60) codes.delete(codes.keys().next().value!);
+  }
+  return p;
+}
 
 async function render() {
   const t = ++turn, l = fromHash(location.hash), h = hist;
@@ -174,7 +191,9 @@ async function renderFile(slug: string, path: string, line: number, h: Hist, t: 
     dropView();
     shown = { repo: r, path };
     main.innerHTML = '';
-    view = new CodeView(f, (from, to) => get<CodeRes>(`/repos/${r.id}/code`, { path, from, to }), barH, where, (e) => toast(message(e)));
+    const inserts = opened.get(key) ?? new Map<number, HTMLElement[]>();
+    opened.set(key, inserts);
+    view = new CodeView(f, (from, to) => get<CodeRes>(`/repos/${r.id}/code`, { path, from, to }), barH, where, (e) => toast(message(e)), inserts);
     main.append(view.el);
     fileBar(path);
     view.start();
@@ -189,26 +208,83 @@ async function renderFile(slug: string, path: string, line: number, h: Hist, t: 
   await view.show(h.spot ?? { line: line || 1, top: line ? barH() + (innerHeight - barH()) * 0.25 : barH() });
   if (t !== turn) return;
   view.mark(hit);
+  drawAll();
 }
 
 function fileBar(path: string) {
   const i = path.lastIndexOf('/');
-  setBar(path.slice(i + 1), '<button class="ctx" data-act="ctx"></button>', `<button class="btn ghost" data-act="dir" data-slug="${esc(shown!.repo.slug)}" data-dir="${esc(i < 0 ? '' : path.slice(0, i))}">ファイル</button>`);
+  setBar(path.slice(i + 1), '<div class="ctxrow"><button class="ctx" data-act="ctx"></button><button class="btn ghost all" data-act="secAll" hidden></button></div>', `<button class="btn ghost" data-act="dir" data-slug="${esc(shown!.repo.slug)}" data-dir="${esc(i < 0 ? '' : path.slice(0, i))}">ファイル</button>`);
+}
+
+/* ───────── 行の下に開くセクション ───────── */
+const sections = () => [...main.querySelectorAll<HTMLElement>('.sec')].map((e) => sectionOf(e)!);
+
+/** 帯の「全部たたむ／全部開く」。2つ以上あるときだけ出す */
+function drawAll() {
+  const b = bar.querySelector<HTMLElement>('.all');
+  if (!b) return;
+  const s = sections();
+  b.hidden = s.length < 2;
+  bar.classList.toggle('many', !b.hidden);
+  b.textContent = s.some((x) => x.open) ? '全部たたむ' : '全部開く';
+}
+
+/** 行の要素の下に開く。同じ場所がもう開いていれば、それを見せる */
+async function openSection(row: HTMLElement, at: Target) {
+  closeSheet();
+  // 同じ行から開いたものは、その行のすぐ下に並ぶ
+  const near: Section[] = [];
+  for (let e = row.nextElementSibling; e?.classList.contains('sec'); e = e.nextElementSibling) near.push(sectionOf(e)!);
+  let s = near.find((x) => x.same(at));
+  if (s) s.open = true;
+  else {
+    const repo = shown!.repo.id;
+    s = new Section(at, (p, a, z) => code(repo, p, a, z), (e) => toast(message(e)));
+    if (row.dataset.l) view!.insert(Number(row.dataset.l), s.el);
+    else (near.at(-1)?.el ?? row).after(s.el);
+    await s.start();
+  }
+  drawAll();
+  if (!s.el.isConnected) return;
+  // 元の行を画面に残したまま、開いたものがなるべく入るように送る
+  const over = s.el.getBoundingClientRect().bottom - innerHeight + 12, room = row.getBoundingClientRect().top - barH() - 30;
+  if (over > 0 && room > 0) scrollBy(0, Math.min(over, room));
+}
+
+/** セクションを開いた元の行 */
+function rowOf(s: Section): HTMLElement | null {
+  let row = s.el.previousElementSibling as HTMLElement | null;
+  while (row?.classList.contains('sec')) row = row.previousElementSibling as HTMLElement | null;
+  return row;
+}
+
+/** 畳む・消す。途中まで読んで見出しの元の場所が上に隠れているときは、開いた元の行まで戻す */
+function shut(s: Section, remove: boolean) {
+  const row = rowOf(s), hidden = s.el.getBoundingClientRect().top < barH();
+  if (remove) {
+    if (row?.dataset.l) view!.remove(Number(row.dataset.l), s.el);
+    else s.el.remove();
+  } else s.open = false;
+  if (hidden && row) scrollBy(0, row.getBoundingClientRect().top - barH() - 30);
+  drawAll();
 }
 
 /** 帯に、いまいる関数と行を出す */
 function where(line: number) {
+  document.documentElement.style.setProperty('--bar', `${barH()}px`);
   const ctx = bar.querySelector<HTMLElement>('.ctx');
   if (!ctx || !view) return;
   const inside = view.file.scopes.filter((s) => s.from <= line && s.to >= line);
   // 関数の中の関数より、外側から見て2つまでに絞る。mod だけのときは出す
   const s = inside.filter((x) => !x.label.startsWith('mod ')).at(-1) ?? inside.at(-1);
-  ctx.innerHTML = `<span>${esc(s?.label ?? shown!.path)}</span><span class="num">${line} / ${view.lines}</span>`;
+  ctx.innerHTML = `<span>${esc(s?.label ?? shown!.path)}</span><span class="num">${line}<span class="tot"> / ${view.lines}</span></span>`;
   ctx.dataset.to = s ? String(s.line) : '';
 }
 
 /* ───────── シート ───────── */
 type SheetState = {
+  /** 押した行の要素と、そのファイル */
+  row: HTMLElement; path: string;
   line: number; col: number; name: string;
   /** その行にあるほかの名前 */
   names: { name: string; col: number }[];
@@ -230,16 +306,16 @@ function closeSheet() {
 }
 
 function openName(row: HTMLElement, name: HTMLElement | null) {
-  const names = [...row.querySelectorAll<HTMLElement>('b')].map((b) => ({ name: b.textContent!, col: Number(b.dataset.c) }));
+  const host = sectionOf(row), names = [...row.querySelectorAll<HTMLElement>('b')].map((b) => ({ name: b.textContent!, col: Number(b.dataset.c) }));
   if (!names.length) {
     // ファイルごと索引にないときは、押しても何も起きない理由を伝える
-    if (!view!.file.indexed && /\.rs$/.test(shown!.path) && row.textContent!.trim()) toast(shown!.repo.status === 'ready' ? WHY.file_not_indexed : WHY.no_index);
+    if (!host && !view!.file.indexed && /\.rs$/.test(shown!.path) && row.textContent!.trim()) toast(shown!.repo.status === 'ready' ? WHY.file_not_indexed : WHY.no_index);
     return closeSheet();
   }
   const col = name ? Number(name.dataset.c) : names.length === 1 ? names[0]!.col : -1;
   document.querySelectorAll('.on').forEach((n) => n.classList.remove('on'));
   row.classList.add('on');
-  S = { line: Number(row.dataset.l), col, name: names.find((n) => n.col === col)?.name ?? '', names };
+  S = { row, path: host?.at.path ?? shown!.path, line: Number(row.dataset.l ?? row.dataset.s), col, name: names.find((n) => n.col === col)?.name ?? '', names };
   drawSheet(true);
   if (col >= 0) void loadDef(S);
 }
@@ -247,20 +323,22 @@ function openName(row: HTMLElement, name: HTMLElement | null) {
 async function loadDef(s: SheetState) {
   const at = s.col;
   s.def = s.err = s.refs = undefined;
-  row(s.line)?.querySelectorAll('b.on').forEach((b) => b.classList.remove('on'));
-  row(s.line)?.querySelector(`[data-c="${at}"]`)?.classList.add('on');
+  s.row.querySelectorAll('b.on').forEach((b) => b.classList.remove('on'));
+  s.row.querySelector(`[data-c="${at}"]`)?.classList.add('on');
   drawSheet(true);
   try {
-    const d = await get<DefRes>(`/repos/${shown!.repo.id}/def`, { path: shown!.path, line: s.line, col: at });
+    const d = await get<DefRes>(`/repos/${shown!.repo.id}/def`, { path: s.path, line: s.line, col: at });
     if (S !== s || s.col !== at) return;
     s.def = d;
+    // 押したらすぐ開けるように、先に読んでおく
+    const p = d.items[0]?.defs[0];
+    if (p && !d.items[0]!.here) code(shown!.repo.id, p.path, ...firstRange(p)).catch(() => {});
   } catch (e) {
     if (S !== s || s.col !== at) return;
     s.err = message(e);
   }
   drawSheet(true);
 }
-const row = (n: number) => view?.row(n) ?? null;
 
 async function loadRefs(item: DefItem) {
   const s = S!;
@@ -270,7 +348,7 @@ async function loadRefs(item: DefItem) {
   r.err = undefined;
   drawSheet(!r.places.length);
   try {
-    const x = await get<RefsRes>(`/repos/${shown!.repo.id}/refs`, { symbol: item.symbol, near: shown!.path, cursor: r.next });
+    const x = await get<RefsRes>(`/repos/${shown!.repo.id}/refs`, { symbol: item.symbol, near: s.path, cursor: r.next });
     r.places.push(...x.places);
     r.next = x.next;
   } catch (e) {
@@ -303,7 +381,7 @@ function drawSheet(top = false) {
   document.body.classList.add('sheeted');
   sheet.scrollTop = y;
   // タップした行がシートに隠れたら、見える所まで送る
-  const r = row(S.line), over = r ? r.getBoundingClientRect().bottom - sheet.getBoundingClientRect().top + 12 : 0;
+  const over = S.row.isConnected ? S.row.getBoundingClientRect().bottom - sheet.getBoundingClientRect().top + 12 : 0;
   if (over > 0 && !refs) scrollBy(0, over);
 }
 
@@ -314,10 +392,10 @@ function itemHTML(d: DefItem, i: number, all: DefRes): string {
   if (d.doc) h += `<div class="doc">${esc(d.doc.length > 500 ? `${d.doc.slice(0, 500)}…` : d.doc)}</div>`;
   const uses = d.refs ? `<button class="btn" data-act="refs" data-i="${i}">使用箇所 ${d.refs}</button>` : '';
   if (d.defs.length > 1) {
-    h += `<p class="msg">定義の候補が ${d.defs.length} 件あります。</p>${placesHTML(d.defs, false)}<div class="btns">${uses}</div>`;
+    h += `<p class="msg">定義の候補が ${d.defs.length} 件あります。</p>${placesHTML(d.defs, false, i)}<div class="btns">${uses}</div>`;
   } else if (d.defs[0]) {
     const p = d.defs[0];
-    h += `<div class="btns">${d.here ? '' : `<button class="btn main" data-act="jump" data-path="${esc(p.path)}" data-line="${p.line}">定義へ</button>`}${uses}</div><div class="at">${d.here ? 'ここが定義です' : `${esc(p.path === shown!.path ? '同じファイル' : p.path)}：${p.line}行`}</div>`;
+    h += `<div class="btns">${d.here ? '' : `<button class="btn main" data-act="openHere" data-i="${i}" data-n="0">ここに開く</button><button class="btn" data-act="jump" data-path="${esc(p.path)}" data-line="${p.line}">飛ぶ</button>`}${uses}</div><div class="at">${d.here ? 'ここが定義です' : `${esc(p.path === S!.path ? '同じファイル' : p.path)}：${p.line}行`}</div>`;
   } else {
     h += `<p class="msg">${d.external ? `リポジトリの外（${esc(d.external.crate)}）にあります。` : WHY[all.reason ?? 'no_definition']}</p><div class="btns">${d.external ? `<a class="btn main" href="${esc(d.external.url)}" target="_blank" rel="noopener noreferrer">ドキュメントを開く</a>` : ''}${uses}</div>`;
   }
@@ -325,25 +403,25 @@ function itemHTML(d: DefItem, i: number, all: DefRes): string {
 }
 
 function refsHTML(r: NonNullable<SheetState['refs']>): string {
-  let h = placesHTML(r.places, true);
+  let h = placesHTML(r.places, true, -1);
   if (r.err) h += `<p class="msg">${esc(r.err)}</p>`;
   if (r.wait) h += '<p class="msg">探しています…</p>';
   else if (r.next !== null) h += `<div class="btns"><button class="btn" data-act="more">続きを出す（${r.places.length} / ${r.item.refs}）</button></div>`;
   return h;
 }
 
-/** ファイルと関数でまとめて並べる */
-function placesHTML(ps: Place[], group: boolean): string {
+/** ファイルと関数でまとめて並べる。押すと、元の行の下に開く。i は定義の何番目の項目か（使用箇所なら -1） */
+function placesHTML(ps: Place[], group: boolean, i: number): string {
   let h = '', path = '', scope = '\0';
-  for (const p of ps) {
+  for (const [n, p] of ps.entries()) {
     if (p.path !== path) {
-      h += `<div class="pfile">${esc(p.path === shown?.path ? `${p.path}（このファイル）` : p.path)}</div>`;
+      h += `<div class="pfile">${esc(p.path === S?.path ? `${p.path}（このファイル）` : p.path)}</div>`;
       path = p.path;
       scope = '\0';
     }
     if (group && p.scope !== scope) h += `<div class="pscope">${esc(p.scope || '関数の外')}</div>`;
     scope = p.scope;
-    h += `<button class="place" data-act="jump" data-path="${esc(p.path)}" data-line="${p.line}"><span class="num">${p.line}</span><code>${esc(p.text)}</code></button>`;
+    h += `<button class="place" data-act="openHere" data-i="${i}" data-n="${n}"><span class="num">${p.line}</span><code>${esc(p.text)}</code></button>`;
   }
   return h;
 }
@@ -379,6 +457,35 @@ function onClick(e: Event) {
     case 'dir': return go({ slug: d.slug!, dir: d.dir! });
     case 'file': return go({ slug: d.slug!, path: d.path! });
     case 'ctx': return d.to ? go({ slug: shown!.repo.slug, path: shown!.path, line: Number(d.to) }) : undefined;
+    case 'openHere': {
+      const i = Number(d.i), n = Number(d.n), s = S!;
+      const p = i < 0 ? s.refs!.places[n]! : s.def!.items[i]!.defs[n]!;
+      return void openSection(s.row, { ...p, title: p.scope || s.name });
+    }
+    case 'secToggle': {
+      const s = sectionOf(b)!;
+      if (s.open) return shut(s, false);
+      s.open = true;
+      return drawAll();
+    }
+    case 'secClose': return shut(sectionOf(b)!, true);
+    case 'secMore': return void sectionOf(b)!.more(d.dir as 'up' | 'down' | 'end');
+    case 'secFile': {
+      const s = sectionOf(b)!;
+      return go({ slug: shown!.repo.slug, path: s.at.path, line: s.at.line });
+    }
+    case 'secAll': {
+      const ss = sections(), v = !ss.some((x) => x.open), y = barH() + 1;
+      // セクションの途中を見ていたら、開いた元の行を出す。そうでなければ、見ている行を動かさない
+      const mid = ss.find((x) => { const r = x.el.getBoundingClientRect(); return r.top < y && r.bottom > y; });
+      const set = () => ss.forEach((x) => (x.open = v));
+      if (mid && !v) {
+        set();
+        const row = rowOf(mid);
+        if (row) scrollBy(0, row.getBoundingClientRect().top - barH() - 30);
+      } else view?.steady(set);
+      return drawAll();
+    }
     case 'jump': return go({ slug: shown!.repo.slug, path: d.path!, line: Number(d.line) });
     case 'close': return closeSheet();
     case 'pick':

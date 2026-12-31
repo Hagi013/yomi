@@ -58,6 +58,28 @@ button,a{font:inherit;color:inherit;-webkit-tap-highlight-color:transparent;touc
 .ln b.on{background:var(--pick);border-radius:3px;box-shadow:0 0 0 2px var(--pick)}
 @media(hover:hover){.ln b:hover{text-decoration:underline}}
 
+/* 行の下に開くセクション */
+.sec{margin:4px 0 8px;border:solid var(--main);border-width:1px 0 1px 4px;background:var(--panel)}
+.sechead{position:sticky;top:var(--bar,83px);z-index:2;display:flex;align-items:center;background:var(--soft);border-bottom:1px solid var(--line)}
+.sec .sec .sechead{z-index:3}
+.sec .sec .sec .sechead{z-index:4}
+.sec.shut>.sechead{border-bottom:0}
+.sectog{flex:1;min-width:0;display:flex;align-items:center;gap:10px;min-height:46px;padding:5px 4px 5px 10px;border:0;background:none;text-align:left;cursor:pointer}
+.tri{flex:none;width:0;height:0;border:solid transparent;border-width:6px 5px 0;border-top-color:var(--main)}
+.shut>.sechead .tri{border-width:5px 0 5px 6px;border-color:transparent;border-left-color:var(--main);margin:0 2px}
+.sect{min-width:0;display:flex;flex-direction:column}
+.secname,.secat{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:600 13px/1.4 var(--mono)}
+.secat{font-weight:400;font-size:12px;color:var(--mute);direction:rtl;text-align:left;unicode-bidi:plaintext}
+.sechead .x{font-size:20px;min-width:44px}
+.seclines{padding:4px 0}
+.up,.down{display:flex}
+.up button,.down button{flex:1;min-height:40px;border:0;background:var(--soft);color:var(--main);font:600 13px/1.4 system-ui,-apple-system,"Hiragino Sans","Noto Sans CJK JP",sans-serif;cursor:pointer}
+.down button+button{border-left:1px solid var(--line)}
+.ctxrow{display:flex;border-top:1px solid var(--line)}
+.ctxrow .ctx{border-top:0;flex:1;min-width:0}
+.many .tot{display:none}
+.btn.all{min-height:34px;font-size:13px}
+
 /* 読み込みに時間がかかるときだけ出す */
 #bar::after{content:"";position:absolute;left:0;bottom:-1px;width:30%;height:3px;background:var(--main);opacity:0}
 .loading #bar::after{opacity:1;animation:slide 1s .25s infinite linear backwards}

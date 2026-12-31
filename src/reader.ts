@@ -91,7 +91,7 @@ export class Reader {
       }
     const lines = [];
     for (let n = a; n <= z; n++) lines.push({ text: s.lines[n - 1]!, marks: overlay(s.marks[n - 1]!, names.get(n) ?? []) });
-    return { from: a, lines };
+    return { from: a, total: s.lines.length, lines };
   }
 
   /** その位置の名前の定義。候補が複数あれば全部返す */
@@ -137,16 +137,16 @@ export class Reader {
     return Promise.all(
       rows.map(async (r) => {
         const s = scope.get(r.file_id, r.line, r.line);
-        return { path: r.path, line: r.line, col: r.col, text: ((await this.source(r.path)).lines[r.line - 1] ?? '').trim().slice(0, 200), scope: s ? label(s.key, s.name, s.kind) : '' };
+        return { path: r.path, line: r.line, col: r.col, text: ((await this.source(r.path)).lines[r.line - 1] ?? '').trim().slice(0, 200), scope: s ? label(s.key, s.name, s.kind) : '', ...(r.a && r.z ? { body: [r.a, r.z] as [number, number] } : {}) };
       }),
     );
   }
 }
 
-type Raw = { file_id: number; path: string; line: number; col: number };
+type Raw = { file_id: number; path: string; line: number; col: number; a: number | null; z: number | null };
 /** 「どこにいるか」に使う定義。1行だけのものは、関数に限る（フィールドなどを除く） */
 const NAMED = "(o.body_to > o.body_from OR s.kind IN ('fn', 'method', 'trait method'))";
-const PLACE = 'SELECT o.file_id, f.path, o.line, o.col FROM occurrence o JOIN file f ON f.id = o.file_id';
+const PLACE = 'SELECT o.file_id, f.path, o.line, o.col, o.body_from AS a, o.body_to AS z FROM occurrence o JOIN file f ON f.id = o.file_id';
 
 function parse(buf: Buffer, path: string): Source {
   if (buf.subarray(0, 8000).includes(0)) throw new Unreadable('テキストではないので表示できません');
