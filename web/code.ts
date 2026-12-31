@@ -187,7 +187,8 @@ export class CodeView {
 
   /** 読んでいるのは画面の上端より少し下なので、上から4分の1の行を「いまいる所」とする */
   private moved() {
-    const row = this.topRow(Math.min(scrollY, (innerHeight - this.barH()) * 0.25)) ?? this.topRow();
+    // Safari は位置を整数に丸めるので、行の境目ではなく、少し中を見る
+    const row = this.topRow(Math.min(scrollY, (innerHeight - this.barH()) * 0.25 + 6)) ?? this.topRow();
     if (row) this.onMove(Number(row.dataset.l));
   }
 

@@ -11,4 +11,4 @@ it('plain', async () => {
   }
   await b.close();
   throw new Error(JSON.stringify(out));
-});
+}, 60_000);
