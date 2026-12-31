@@ -58,9 +58,14 @@ const open = async (hash: string, line: number) => {
   await page.waitForSelector(`[data-l="${line}"].hit`);
   await page.waitForTimeout(300);
 };
+/**
+ * 指で押す。Linux 版の WebKit は、page.tap で touchend までしか起こさず、click を起こさない
+ * （iPhone の Safari は起こす）。そのため WebKit ではクリックで代える。
+ */
+const press = (sel: string) => (process.env.YOMI_BROWSER === 'webkit' ? page.click(sel) : page.tap(sel));
 const top = (line: number) => page.evaluate((n) => document.querySelector(`[data-l="${n}"]`)?.getBoundingClientRect().top ?? null, line);
 const tapName = async (line: number, name: string) => {
-  await page.tap(`[data-l="${line}"] b:text-is("${name}")`);
+  await press(`[data-l="${line}"] b:text-is("${name}")`);
   await page.waitForSelector('#sheet .btn.main');
 };
 
@@ -76,7 +81,7 @@ describe('読む画面', { timeout: 120_000 }, () => {
       await page.waitForTimeout(200);
       await tapName(line, `f${to(k)}`);
       seen.push({ line, top: (await top(line))! });
-      await page.tap('#sheet .btn.main');
+      await press('#sheet .btn.main');
       k = to(k);
       await page.waitForSelector(`[data-l="${lineOf(k)}"].hit`);
       await page.waitForTimeout(150);
@@ -86,7 +91,7 @@ describe('読む画面', { timeout: 120_000 }, () => {
       expect(await page.innerText('.ctx')).toContain(`${lineOf(k)} / 11000`);
     }
     for (const s of seen.reverse()) {
-      await page.tap('text=戻る');
+      await press('text=戻る');
       await page.waitForFunction((n) => document.querySelector(`[data-l="${n}"]`), s.line);
       await page.waitForTimeout(250);
       expect(Math.abs((await top(s.line))! - s.top)).toBeLessThanOrEqual(2);
@@ -98,10 +103,10 @@ describe('読む画面', { timeout: 120_000 }, () => {
     await open('src/big.rs', lineOf(500) + 5);
     const before = await top(lineOf(500) + 5);
     await tapName(lineOf(500) + 5, 'g');
-    await page.tap('#sheet .btn.main');
+    await press('#sheet .btn.main');
     await page.waitForSelector('text=g.rs');
     await page.waitForSelector('[data-l="1"].hit');
-    await page.tap('text=戻る');
+    await press('text=戻る');
     await page.waitForSelector(`[data-l="${lineOf(500) + 5}"].hit`);
     await page.waitForTimeout(250);
     expect(Math.abs((await top(lineOf(500) + 5))! - before!)).toBeLessThanOrEqual(2);
@@ -134,7 +139,7 @@ describe('読む画面', { timeout: 120_000 }, () => {
       if (Number(new URL(r.request().url()).searchParams.get('from')) > goal) await new Promise((f) => setTimeout(f, 500));
       await r.continue();
     });
-    await page.tap('#sheet .btn.main');
+    await press('#sheet .btn.main');
     for (let i = 0; i < 4; i++) {
       await page.waitForTimeout(90);
       await page.evaluate(() => scrollBy(0, 3));
@@ -150,11 +155,11 @@ describe('読む画面', { timeout: 120_000 }, () => {
     await open('src/big.rs', lineOf(22));
     expect(await page.evaluate(() => [document.documentElement.scrollWidth - innerWidth, Math.max(...[...document.querySelectorAll('.ln')].map((e) => e.scrollWidth - e.clientWidth))])).toEqual([0, 0]);
     await tapName(lineOf(22) + 5, 'g');
-    await page.tap('text=/^使用箇所/');
+    await press('text=/^使用箇所/');
     await page.waitForSelector('.place');
-    await page.tap('text=/^続きを出す/');
+    await press('text=/^続きを出す/');
     await page.waitForFunction(() => document.querySelectorAll('.place').length === 120);
-    await page.locator('.place').nth(80).tap();
+    await press('.place >> nth=80');
     await page.waitForSelector(`[data-l="${lineOf(80) + 5}"].hit`);
   });
 
@@ -165,7 +170,7 @@ describe('読む画面', { timeout: 120_000 }, () => {
     await page.waitForSelector('text=このコミットに、そのファイルはありません');
     await open('src/big.rs', 5);
     await page.route('**/api/**', (r) => r.abort());
-    await page.tap('[data-l="5"] b');
+    await press('[data-l="5"] b');
     await page.waitForSelector('text=自宅のサーバーにつながりません');
   });
 });

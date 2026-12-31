@@ -13,5 +13,5 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - run: npm ci && npx vite build && npx playwright install --with-deps webkit
-      - run: npx vitest run test/dbg.ui.test.ts
+      - run: npx vitest run .ui.test.ts
         env: { YOMI_BROWSER: webkit }
