@@ -6,13 +6,17 @@
     "node": ">=22"
   },
   "scripts": {
+    "build": "vite build",
+    "start": "tsx src/main.ts",
+    "dev": "vite",
     "image": "docker build -t yomi-indexer container",
     "add": "tsx src/cli.ts add",
     "list": "tsx src/cli.ts list",
     "coverage": "tsx src/cli.ts coverage",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --exclude 'test/**/*.docker.test.ts'",
-    "test:docker": "vitest run .docker.test.ts"
+    "test": "vitest run --exclude 'test/**/*.docker.test.ts' --exclude 'test/**/*.ui.test.ts'",
+    "test:docker": "vitest run .docker.test.ts",
+    "test:ui": "vite build && vitest run .ui.test.ts"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",
@@ -22,7 +26,9 @@
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^22.20.8",
+    "playwright": "^1.66.1",
     "typescript": "^7.1.2",
+    "vite": "^8.4.6",
     "vitest": "^5.1.2"
   }
 }

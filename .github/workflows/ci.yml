@@ -23,6 +23,12 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: npm run test:ui
+      - run: npx playwright install --with-deps webkit
+      - name: iPhone と同じ系統の WebKit でも動かす
+        run: npm run test:ui
+        env:
+          YOMI_BROWSER: webkit
       - run: docker version --format '{{.Server.Version}}'
       - run: npm run image
       - run: npm run test:docker

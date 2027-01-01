@@ -6,6 +6,9 @@ export const IMAGE = process.env.YOMI_IMAGE ?? 'yomi-indexer';
 const LABEL = 'dev.yomi.job';
 const MIN = 60_000;
 
+/** ネットワークの isolated（ホストにも届かせない）が使える版 */
+const MIN_DOCKER = 28;
+
 /** 依存の取得で通す宛先。ここ以外へは出られない */
 const ALLOW = ['index.crates.io:443', 'static.crates.io:443', 'github.com:443'];
 
@@ -69,6 +72,7 @@ export class Sandbox {
 
   async index(source: Readable, outFile: string, onStep: (s: Step) => void = () => {}): Promise<void> {
     try {
+      await this.preflight();
       onStep('fetching');
       await this.step('fetching', async () => {
         await docker(['volume', 'create', '--label', LABEL, this.id], { timeoutMs: MIN });
@@ -88,6 +92,25 @@ export class Sandbox {
     } finally {
       source.destroy();
       await this.cleanup();
+    }
+  }
+
+  /** 始める前に、Docker の版とイメージを確かめる。途中で失敗すると、本当の理由が分かりにくいため */
+  private async preflight() {
+    let version: string;
+    try {
+      version = (await docker(['version', '--format', '{{.Server.Version}}'], { timeoutMs: MIN })).toString().trim();
+    } catch (e) {
+      if (!(e instanceof RunError)) throw e;
+      throw new IndexError('fetching', e.reason === 'spawn' ? 'docker コマンドが見つかりません' : 'Docker につながりません。起動しているか確かめてください', e.stderr);
+    }
+    const major = Number(/^(\d+)\./.exec(version)?.[1] ?? NaN);
+    if (major < MIN_DOCKER) throw new IndexError('fetching', `Docker ${MIN_DOCKER} 以降が必要です（いまは ${version}）。索引作りを隔離する機能が、古い版にありません`);
+    try {
+      await docker(['image', 'inspect', '--format', '{{.Id}}', this.image], { timeoutMs: MIN });
+    } catch (e) {
+      if (!(e instanceof RunError)) throw e;
+      throw new IndexError('fetching', '索引用のイメージがありません。先に `npm run image` を実行してください', e.stderr);
     }
   }
 
