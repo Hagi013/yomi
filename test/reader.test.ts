@@ -157,7 +157,7 @@ describe('サーバー', () => {
     expect(await api('code', { path: 'src/a.rs', from: 'x', to: 1 })).toMatchObject({ status: 400 });
     expect(await api('def', { line: 1, col: 1 })).toMatchObject({ status: 400 });
     expect(await api('tree', {}, 99)).toMatchObject({ status: 404 });
-    expect((await fetch(`${base}/api/repos`, { method: 'POST' })).status).toBe(405);
+    expect((await fetch(`${base}/api/repos`, { method: 'PUT' })).status).toBe(405);
     expect((await fetch(`${base}/..%2fpackage.json`)).status).toBe(404);
   });
 

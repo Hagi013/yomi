@@ -164,10 +164,12 @@ CREATE TABLE anchor (
 CREATE TABLE prediction (
   id INTEGER PRIMARY KEY,
   anchor_id INTEGER NOT NULL REFERENCES anchor(id),
-  target_key TEXT,                -- 予想の対象になったシンボル
+  target_key TEXT,                -- 予想の対象にしたシンボル
+  target_name TEXT NOT NULL DEFAULT '',
   kind TEXT NOT NULL CHECK (kind IN ('what','why','break')),
   body TEXT NOT NULL,
   confidence TEXT NOT NULL CHECK (confidence IN ('high','mid','low')),
+  parked INTEGER NOT NULL DEFAULT 0,  -- 後回しにした
   verdict TEXT CHECK (verdict IN ('hit','partial','miss','dropped')),
   evidence_id INTEGER REFERENCES anchor(id),
   lesson TEXT,                    -- 外れた理由
@@ -175,6 +177,8 @@ CREATE TABLE prediction (
   judged_at TEXT,
   CHECK (verdict IS NULL OR verdict = 'dropped' OR evidence_id IS NOT NULL)
 );
+-- 答え合わせを待つ予想は、同時に1つだけ
+CREATE UNIQUE INDEX prediction_active ON prediction(parked) WHERE verdict IS NULL AND parked = 0;
 CREATE TABLE note (
   id INTEGER PRIMARY KEY,
   anchor_id INTEGER NOT NULL REFERENCES anchor(id),
@@ -205,9 +209,14 @@ CREATE TABLE visit (
 | `GET /api/repos/:id/def?path&line&col` | 定義の候補 |
 | `GET /api/repos/:id/refs?symbol&near&cursor` | 使用箇所。行ごとに1件、60件ずつ。読んでいるファイル（near）を先に出す |
 | `GET /api/repos/:id/search?q&type` | `file` / `symbol` / `text` |
-| `POST /api/predictions`、`PATCH /api/predictions/:id` | 予想と判定 |
-| `POST /api/notes`、`PATCH /api/notes/:id` | メモ |
-| `GET /api/repos/:id/log?filter` | 予想とメモの一覧 |
+| `GET /api/repos/:id/log` | 予想とメモの全部。絞り込みは画面で行う |
+| `GET /api/active` | 答え合わせを待っている予想 |
+| `POST /api/repos/:id/predictions`、`PATCH /api/predictions/:id` | 予想する。判定する、後回しにする |
+| `POST /api/repos/:id/notes`、`PATCH`・`DELETE /api/notes/:id` | メモを残す。解決する、消す |
+
+行の本文は画面から受け取らず、コミットから取る。
+
+書き込みは、JSONで、`Origin` が開いている画面と同じものだけを受ける。`Host` は localhost、IPアドレス、点のない名前、`*.ts.net`、`YOMI_HOSTS` に書いた名前だけを受ける。ほかのサイトを開いたブラウザから書き込まれるのを防ぐため。
 
 定義の答え方は4種類に分ける。
 - `exact`：索引で見つかった（複数なら全部返す）
@@ -232,8 +241,8 @@ impl Socket > process    2033 / 10633
  set_state                  (タップで開く)
  fn set_state(&mut self,
               state: State)
- [ここに開く]  [飛ぶ]  [使用箇所 23]
- [予想する]  [メモ]
+ [ここに開く] [予想して開く] [飛ぶ]
+ [使用箇所 23] [メモ]
 ----------------------------------------
 ```
 
@@ -251,17 +260,22 @@ impl Socket > process    2033 / 10633
 - コードは200行ずつ、近づいたら読み込む。古いブラウザでも動くよう、`content-visibility` には頼らない。遠くなった行は捨て、上の高さが変わっても、見ている行は動かさない。
 - 戻る道はブラウザの履歴に載せる。画面の端からのスワイプでも戻れる。
 
-**記録の画面**：未判定の予想、外れ、疑問、改善案で絞り込む。タップするとその行へ飛ぶ。
+- 説明のコメントは「説明を読む」に畳んでおく。答えそのものなので、先に自分で考えられるようにするため。
+- 名前のない行（コメントなど）にもメモを残せる。
+- 予想やメモのある行には、左に小さな印を付ける。赤は外れ、黄は未解決の疑問、輪は未判定。
+
+**記録の画面**：未判定の予想、外れ、疑問、改善案で絞り込む。「外れ」では「自信があったのに外れた」ものを先に出す。タップするとその行へ飛ぶ。
 
 ## 8. 予想の流れ
 
-1. シートの「予想する」で、型を1つ選ぶ：**何をする？／なぜここで？／ないと何が壊れる？**
-2. 一言と自信（高・中・低）を入れて「飛ぶ」。定義へ移動する。
-3. 判定するまで、画面の下に予想が残る。別の場所へ移動しても消えない。
-4. 根拠になった行をタップし、「当たり・一部・外れ」を選ぶ。**根拠の行がないと判定できない**。自己採点が甘くなるのを防ぐため。
-5. 一部か外れなら「何を勘違いしていた？」を一言残す（空でもよい）。
+1. シートの「予想して開く」で、型を1つ選ぶ：**何をする？／なぜここで？／ないと何が壊れる？**
+2. 一言書いて、自信（高・中・低）を押す。それが送信を兼ねていて、押すと行の下に定義が開く。
+3. 判定するまで、画面の下に予想が残る。別の場所へ移動しても、読み込み直しても消えない。
+4. 「答え合わせ」を押し、根拠になった行をタップして、「当たり・一部・外れ」を選ぶ。**根拠の行がないと判定できない**。自己採点が甘くなるのを防ぐため。
+5. 一部か外れなら「何を勘違いしていた？」を一言残す（空でもよい）。一度付けた判定は変えられない。
 
-- 同時に開ける予想は1つ。新しく始めるときは、前の予想を後回しにするか、取り下げる。
+- 答え合わせを待つ予想は、同時に1つ。新しく始めると、前の予想は自動で後回しになる。「記録」の「未判定」から戻せる。
+- 保存に失敗しても、シートを閉じても、書きかけの文字は消さない。
 - 正解率は大きく出さない。当てやすい予想ばかりになるのを避ける。目立たせるのは「自信が高かったのに外れた」もの。
 
 ## 9. 完了条件
@@ -278,8 +292,8 @@ impl Socket > process    2033 / 10633
 - [x] 日本語や絵文字を含む行でも、タップした名前がずれない
 
 **予想とメモ**
-- [ ] 予想を始めてから飛ぶまで、文字入力を除いて4タップ以内
-- [ ] サーバーを再起動しても、索引を作り直しても、予想とメモが残る
+- [x] 予想を始めてから開くまで、文字入力を除いて4タップ以内（2タップ）
+- [x] サーバーを再起動しても、索引を作り直しても、予想とメモが残る
 
 **使ってみての判断（2週間後）**
 - 続ける：判定した予想が10件以上あり、外れを1回以上見返した

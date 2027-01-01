@@ -2,7 +2,7 @@
 
 スマホでOSSのコードを歩き回り、予想しながら読んで、理解を育てる個人用ツール。
 
-設計は [docs/DESIGN.md](docs/DESIGN.md)。いまは2段階目（読む画面とジャンプ）まで。予想とメモ、検索はまだない。
+設計は [docs/DESIGN.md](docs/DESIGN.md)。いまは3段階目（予想とメモ）まで。検索はまだない。
 
 ## 準備
 
@@ -35,9 +35,9 @@ tailscale serve --bg 8790                 # 表示された https の URL を開
 tailscale serve --bg --https=8443 8790    # 443 をほかで使っているとき
 ```
 
-データは `data/` に入る（`YOMI_DATA` で変更可）。`data/index/` は消しても作り直せる。`data/yomi.db` は消さない。
+データは `data/` に入る（`YOMI_DATA` で変更可）。`data/index/` は消しても作り直せる。`data/yomi.db` には予想とメモが入っているので、消さない。
 
-ポートは `PORT` で変えられる。コンテナの上限は `YOMI_MEMORY`（標準 `6g`）と `YOMI_CPUS`（標準 `2`）で変えられる。
+ポートは `PORT` で変えられる。Tailscale 以外の独自の名前で開くときは、その名前を `YOMI_HOSTS` に書く（カンマ区切り）。コンテナの上限は `YOMI_MEMORY`（標準 `6g`）と `YOMI_CPUS`（標準 `2`）で変えられる。
 
 ## 安全について
 
