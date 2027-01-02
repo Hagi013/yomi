@@ -66,7 +66,7 @@ function loadStatic(dir: string): Map<string, { type: string; body: Buffer }> {
   return m;
 }
 
-export function createServer(store: Store, distDir: string): http.Server {
+export function createServer(store: Store, distDir: string, version = 'dev'): http.Server {
   const files = loadStatic(distDir), log = new Log(store.db);
   const readers = new Map<string, Reader>();
 
@@ -117,6 +117,8 @@ export function createServer(store: Store, distDir: string): http.Server {
 
   async function api(p: string, q: URLSearchParams): Promise<unknown> {
     if (p === '/api/repos') return store.list().map(res);
+    // デプロイのときに、新しい版が画面もデータも読めているかを確かめる
+    if (p === '/api/health') return { ok: files.has('/index.html') && store.list().length >= 0, version };
     if (p === '/api/active') return { active: log.active() } satisfies ActiveRes;
     const m = /^\/api\/repos\/(\d{1,9})(?:\/(tree|file|code|def|refs|log))?$/.exec(p);
     const row = m && store.list().find((r) => r.id === Number(m[1]));

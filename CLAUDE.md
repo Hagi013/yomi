@@ -15,8 +15,10 @@
 - 画面は、正解率を大きく出さない。予想を強制しない。
 - 依存パッケージの install スクリプトは走らせない（`.npmrc`）。それが要る依存は足さない。
 - 計測では、索引にないファイルも必ず数える。
+- `yomi.db` の表の変更は、前の版のコードでも読み書きできる形（足すだけ）にする。`make rollback` で、前の版が新しい表を使うことがあるため。
 
 ## 進め方
+- `deploy/`、`src/main.ts` を変えたら、CIの `deploy`（本物のsystemdで通す試験）が通ることを確かめる。
 - `npm run typecheck`、`npm test`。`src/sandbox.ts` か `container/` を変えたら `npm run test:docker` も、`web/` を変えたら `npm run test:ui` も通す。
 - 画面を変えたPRには、幅390pxで実際に動かしたスクリーンショットを付ける。
 - 文書とコメントは日本語。

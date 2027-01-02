@@ -61,3 +61,20 @@ jobs:
         run: |
           npm run add -- smoltcp-rs/smoltcp
           npm run coverage -- smoltcp-rs/smoltcp --max 6
+
+  # 本物の systemd で、make setup / deploy / rollback を通す
+  deploy:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: shellcheck deploy/*.sh || ! command -v shellcheck
+      - run: ./deploy/e2e.sh
+      - if: failure()
+        run: sudo journalctl -u yomi.service -u yomi.socket -n 80 --no-pager

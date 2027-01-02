@@ -6,34 +6,42 @@
 
 ## 準備
 
+- systemd のある Linux（Ubuntu など）、`make`、`git`、`curl`
 - Node 22以降（コンパイラは要らない）
-- Docker 28以降（索引作りの隔離に使う）。`docker version --format '{{.Server.Version}}'` で確かめられる
+- Docker 28以降（索引作りの隔離に使う）
 - コンテナで使えるメモリ4GB以上（tokioの索引作りで2GB強使った）
+- Tailscale（スマホから開くため）
 
 ```sh
-npm install
-npm run build     # 画面を作る（更新したときも）
-npm run image     # 索引用のイメージを作る（最初の1回と、container/ を変えたとき）
+make setup        # 確認、自動起動の登録、デプロイ、Tailscale への公開まで
+make add REPO=smoltcp-rs/smoltcp
 ```
+
+足りないものがあれば、理由を出して止まる（`make doctor` だけでも確かめられる）。
 
 ## 使い方
 
 ```sh
-npm run add -- smoltcp-rs/smoltcp        # 取り込んで索引を作る
-npm run add -- smoltcp-rs/smoltcp --force  # 同じコミットのまま、索引だけ作り直す
-npm run list
-npm start                                # http://127.0.0.1:8790
-npm run coverage -- smoltcp-rs/smoltcp   # 定義につながる名前の割合
+make              # 一覧
+make deploy       # main の最新を出す
+make deploy REF=ブランチ名   # マージ前の版を試す（手元のコミットは REF=HEAD）
+make rollback     # 1つ前の版に戻す
+make status
+make logs
 ```
 
-### スマホで開く
+`make deploy` がすること：
 
-サーバーは自分のマシンの中だけで待ち受ける。Tailscale で、自分の端末だけに公開する。
+1. 版ごとのフォルダ（`.deploy/releases/`）に組み立てる。動いている版には触らない
+2. 予想とメモを `data/backups/` に写す（新しい10個を残す）
+3. 写しを使って別のポートで動かし、正しく答えるかを確かめる
+4. 切り替えて起動し直す。答えなければ、自動で前の版に戻す
 
-```sh
-tailscale serve --bg 8790                 # 表示された https の URL を開く
-tailscale serve --bg --https=8443 8790    # 443 をほかで使っているとき
-```
+待ち受けはsystemd（`yomi.socket`）が持っているので、入れ替えの間に来た通信は少し待つだけで、切れない。動いている版は、途中の処理を終えてから止まる。
+
+自分だけの設定は `.env` に書く（`YOMI_HOSTS=…`、`YOMI_MEMORY=3g` など）。変えたら `make restart`。
+
+systemd のないマシン（Macなど）では、`npm install && npm run build && npm run image` のあと、`npm run add -- …` と `npm start` で動く。
 
 データは `data/` に入る（`YOMI_DATA` で変更可）。`data/index/` は消しても作り直せる。`data/yomi.db` には予想とメモが入っているので、消さない。
 

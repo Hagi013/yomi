@@ -1,0 +1,10 @@
+[Unit]
+Description=yomi の待ち受け
+
+[Socket]
+ListenStream=127.0.0.1:@PORT@
+# サーバーが入れ替わる間に来た通信を、ここで待たせる
+Backlog=256
+
+[Install]
+WantedBy=sockets.target
