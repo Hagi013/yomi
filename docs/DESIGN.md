@@ -67,7 +67,7 @@ tokioで索引にないのは、マクロの中、Windows専用、`tokio_unstabl
 自宅マシン
    server (Node/TypeScript)
      |-- repos/   git の bare clone（表示するコードの出どころ）
-     |-- yomi.db  予想・メモ・閲覧履歴（消してはいけない）
+     |-- yomi.db  予想・メモ・続きの位置（消してはいけない）
      |-- index/   コミットごとの索引 .db（作り直せる）
      `-- 索引ジョブ --> 使い捨てコンテナ
 ```
@@ -76,7 +76,7 @@ tokioで索引にないのは、マクロの中、Windows専用、`tokio_unstabl
 - 言語はTypeScript。サーバーは `127.0.0.1` だけで待ち受け、`tailscale serve` で自分の端末に公開する。
 - SQLiteは `better-sqlite3` を使う。索引と予想・メモは別ファイルにし、索引だけを消して作り直せるようにする。
 - 表示するコードは必ず `git show <sha>:<path>` から読む。コンテナが書き換えたファイルは表示しない。
-- keikoとは別リポジトリにする。文字一致の定義検索（`server/repo.ts` の `defs`）だけ、写して使う。
+- keikoとは別リポジトリにする。
 
 ## 4. 取り込みと索引
 
@@ -87,6 +87,12 @@ tokioで索引にないのは、マクロの中、Windows専用、`tokio_unstabl
 3. **依存の取得**（コンテナ、決めた宛先だけ通信可）：`cargo fetch`。標準ライブラリの依存も取る
 4. **索引作り**（コンテナ、通信なし）：`rust-analyzer scip`。機能はすべて有効にする
 5. **変換**（ホスト）：SCIPを読んで索引DBに入れ、一時ボリュームを消す。
+
+**画面から頼まれた取り込み**（`src/jobs.ts`）
+- 1つずつ、サーバーとは別のプロセス（`cli.ts add`）で動かす。変換が重く、同じプロセスでは読む画面まで止まるため。
+- 頼まれたことは `job` に残す。デプロイや再起動で止めるときは、コンテナを片付けてから手放し、次に起動した版が最初からやり直す。
+- いきなり落ちたら、残ったコンテナを消してやり直す。3回続いたらあきらめる。
+- 直下に `Cargo.toml` がなければ、コンテナを使わずに `fallback` にする。
 
 **コンテナの条件**（3と4の両方）
 - 一般ユーザーで実行し、`--cap-drop=ALL`、`--security-opt=no-new-privileges`、`--read-only` を付ける
@@ -188,13 +194,22 @@ CREATE TABLE note (
   resolved_at TEXT,
   created_at TEXT NOT NULL
 );
-CREATE TABLE visit (
-  id INTEGER PRIMARY KEY,
-  repo_id INTEGER NOT NULL REFERENCES repo(id),
+-- リポジトリごとの、最後に読んでいた所
+CREATE TABLE position (
+  repo_id INTEGER PRIMARY KEY REFERENCES repo(id),
   path TEXT NOT NULL,
   line INTEGER NOT NULL,
-  via TEXT NOT NULL CHECK (via IN ('def','ref','search','tree','back','resume')),
+  label TEXT NOT NULL,            -- いた関数など
   at TEXT NOT NULL
+);
+-- 頼まれたか、動いている取り込み。終わったら消す
+CREATE TABLE job (
+  slug TEXT PRIMARY KEY,
+  force INTEGER NOT NULL DEFAULT 0,
+  tries INTEGER NOT NULL DEFAULT 0,
+  pid INTEGER,                    -- 動かしているプロセス。待っている間は空
+  beat_at TEXT,
+  created_at TEXT NOT NULL
 );
 ```
 
@@ -202,14 +217,16 @@ CREATE TABLE visit (
 
 | | 内容 |
 |---|---|
-| `POST /api/repos` | URLを受け取り、取り込みを始める |
+| `GET /api/repos` | 一覧。状態、取り込みの様子、続きの位置、未判定の予想と未解決の疑問の数 |
+| `POST /api/repos` | URLを受け取り、取り込みの順番に入れる |
+| `POST /api/repos/:id/position` | 読んでいる所を覚える |
 | `GET /api/repos/:id` | 状態と、失敗の理由 |
 | `GET /api/repos/:id/tree` | ファイル一覧 |
 | `GET /api/repos/:id/file?path` | 行ごとの幅（高さの見積もり用）と、関数などの範囲 |
 | `GET /api/repos/:id/code?path&from&to` | コードと、各行のタップできる名前（最大400行） |
 | `GET /api/repos/:id/def?path&line&col` | 定義の候補 |
 | `GET /api/repos/:id/refs?symbol&near&cursor` | 使用箇所。行ごとに1件、60件ずつ。読んでいるファイル（near）を先に出す |
-| `GET /api/repos/:id/search?q&type` | `file` / `symbol` / `text` |
+| `GET /api/repos/:id/search?q&type` | `file` / `symbol` / `text`。80件まで |
 | `GET /api/repos/:id/log` | 予想とメモの全部。絞り込みは画面で行う |
 | `GET /api/active` | 答え合わせを待っている予想 |
 | `POST /api/repos/:id/predictions`、`PATCH /api/predictions/:id` | 予想する。判定する、後回しにする |
@@ -221,13 +238,18 @@ CREATE TABLE visit (
 
 定義の答え方は4種類に分ける。
 - `exact`：索引で見つかった（複数なら全部返す）
-- `guess`：文字一致で見つけた。画面に「推定」と出す
+- `guess`：文字の一致で見つけた。画面に「推定」と出し、そうした理由（索引がない、など）も伝える
 - `external`：リポジトリの外。クレート名と、公式ドキュメントへのリンクを出す
 - `none`：見つからない
 
 ## 7. 画面
 
-**入口**：前回の続き、リポジトリ一覧、URLの追加。開いたら1タップで続きに戻れる。
+**入口**：前回の続き、リポジトリ一覧、URLの追加。開いたら1タップで続きに戻れる。取り込みの間は、様子を2秒ごとに描き直す。読んでいる所は、3秒止まったときと、画面を離れるときに送る。
+
+**探す**：名前、ファイル、中身の3つ。打つたびに探す。
+- 名前は、完全一致、先頭一致、それ以外の順。テストは後ろ。`Socket::process` のように持ち主も書ける。
+- ファイルは、空白で区切った言葉を全部含むもの。中身は、大文字を含めて打ったときだけ、大文字と小文字を区別する。コード、テスト、文書の順。
+- 言葉はURLに残す。結果から飛んで戻ると、同じ結果と位置に戻る。
 
 **読む画面**
 
@@ -255,6 +277,8 @@ impl Socket > process    2033 / 10633
   - 開いたものは、別のファイルへ行って戻っても残る。ページを読み込み直すと消える。
 - 「飛ぶ」はファイルごと移動する。元の位置は戻る道に積み、戻るとスクロール位置も元に戻る。
 - 長い行は字下げを保って折り返す。横スクロールはなし。`::` や `(`、`.` の切れ目で折り、名前の途中では折らない。
+- **色は、名前の種類で分ける**：型、関数、マクロ、定数と値、フィールド、モジュール。索引の種類を使うので、形だけでは分からないもの（フィールドと変数など）も見分けられる。ローカル変数、引数、記号は地の色のままにし、よそから来た名前を目立たせる。`self` は数が多いので控えめにする。定義は太字。どの色も、背景とのコントラストを4.5以上にする。
+- 索引がない所では、字句だけで色を付け（Go、TypeScript、Python、C、Javaなど）、名前を押すと文字の一致で定義を探す。変数と引数は、いる関数の中だけで探す。
 - 狭い画面では、字下げの幅を半分に詰める。行番号は行の横に置かず、上の帯に出す。どちらもコードの幅をかせぐため。
 - 索引にないファイルでは、行を押したときに理由を伝える。
 - 上に、いまいる `impl` と関数を固定表示する。
@@ -295,6 +319,11 @@ impl Socket > process    2033 / 10633
 **予想とメモ**
 - [x] 予想を始めてから開くまで、文字入力を除いて4タップ以内（2タップ）
 - [x] サーバーを再起動しても、索引を作り直しても、予想とメモが残る
+
+**検索と推定**
+- [x] 検索は1秒以内に返る（tokioで0.5秒以下）
+- [x] 索引のないコードで、名前を無作為に押して9割以上に候補が出る（gorilla/muxの2ファイルで240か所のうち227。pallets/clickは標準ライブラリの名前が多く、120か所のうち98。正しさは目で見た範囲だけ）
+- [x] 画面から頼んだ取り込みが、途中で再起動しても終わる
 
 **使ってみての判断（2週間後）**
 - 続ける：判定した予想が10件以上あり、外れを1回以上見返した

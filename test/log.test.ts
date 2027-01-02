@@ -115,7 +115,7 @@ describe('消えないこと', () => {
   it('前の版のデータベースを、中身を残したまま上げられる', () => {
     const dir = tmp(), s = new Store(dir);
     s.start('demo/old');
-    s.db.exec('DROP TABLE note; DROP TABLE prediction; DROP TABLE anchor; PRAGMA user_version = 1');
+    s.db.exec('DROP TABLE note; DROP TABLE prediction; DROP TABLE anchor; DROP TABLE position; DROP TABLE job; PRAGMA user_version = 1');
     s.close();
     const t = new Store(dir);
     expect(t.list()).toMatchObject([{ slug: 'demo/old' }]);

@@ -2,7 +2,7 @@
 
 スマホでOSSのコードを歩き回り、予想しながら読んで、理解を育てる個人用ツール。
 
-設計は [docs/DESIGN.md](docs/DESIGN.md)。いまは3段階目（予想とメモ）まで。検索はまだない。
+設計は [docs/DESIGN.md](docs/DESIGN.md)。v0.1 の範囲（読む、飛ぶ、探す、予想とメモ）まで動く。
 
 ## 準備
 
@@ -14,8 +14,9 @@
 
 ```sh
 make setup        # 確認、自動起動の登録、デプロイ、Tailscale への公開まで
-make add REPO=smoltcp-rs/smoltcp
 ```
+
+リポジトリは、開いた画面の「取り込む」から足せる（`make add REPO=smoltcp-rs/smoltcp` でもよい）。正確なジャンプは Rust だけで、ほかの言語は文字の一致による推定になる。
 
 足りないものがあれば、理由を出して止まる（`make doctor` だけでも確かめられる）。
 

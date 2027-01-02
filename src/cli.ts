@@ -2,6 +2,8 @@ import { parseArgs } from 'node:util';
 import { coverage } from './coverage.ts';
 import { parseSlug, Repo } from './git.ts';
 import { ingest } from './ingest.ts';
+import { interrupt, interrupted } from './run.ts';
+import { sweep } from './sandbox.ts';
 import { Store } from './store.ts';
 
 const USAGE = `使い方
@@ -13,6 +15,8 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: { f
 const [cmd, target] = positionals;
 const store = new Store(process.env.YOMI_DATA ?? 'data');
 const LABEL = { cloning: '取得中', fetching: '依存を取得中', indexing: '索引を作成中', ready: '完了', fallback: '索引なしで読めます', failed: '失敗' };
+
+const add = (slug: string, force: boolean, t: number) => ingest(store, slug, { force, onStatus: (s) => console.log(`${((Date.now() - t) / 1000).toFixed(1).padStart(6)}秒  ${LABEL[s]}`) });
 
 async function main(): Promise<number> {
   if (cmd === 'list') {
@@ -26,8 +30,23 @@ async function main(): Promise<number> {
   const slug = parseSlug(target);
 
   if (cmd === 'add') {
-    const t = Date.now();
-    const r = await ingest(store, slug, { force: values.force, onStatus: (s) => console.log(`${((Date.now() - t) / 1000).toFixed(1).padStart(6)}秒  ${LABEL[s]}`) });
+    const t = Date.now(), force = !!values.force;
+    const old = store.jobs().find((j) => j.slug === slug)?.pid;
+    store.claim(slug, force);
+    // 前に動かしていたものが、マシンごと落ちるなどして残したものを消す
+    if (old && old !== process.pid) await sweep(old);
+    // 止めるように言われたら、コンテナを片付けてから終わる
+    for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, interrupt);
+    const beat = setInterval(() => store.beat(slug), 10_000);
+    let r: Awaited<ReturnType<typeof ingest>>;
+    try {
+      r = await add(slug, force, t);
+    } finally {
+      clearInterval(beat);
+      // サーバーが入れ替わるために止めたのなら、頼まれたことは残し、次の版に任せる
+      if (interrupted() && process.env.YOMI_JOB) store.release(slug, process.pid, true);
+      else store.finish(slug);
+    }
     if (r.stats) console.log(`${slug}@${r.row.sha.slice(0, 12)}：ファイル ${r.stats.files}、シンボル ${r.stats.symbols}、出現 ${r.stats.occurrences}、捨てたもの ${r.stats.dropped}`);
     else if (r.row.status === 'ready') console.log(`${slug} は取り込み済みです。作り直すなら --force を付けてください`);
     if (r.row.error) console.error(`${r.row.error}\n${r.detail ?? ''}`.trim());

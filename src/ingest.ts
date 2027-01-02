@@ -4,9 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { convert, type ConvertStats } from './convert.ts';
 import { Repo } from './git.ts';
-import { RunError } from './run.ts';
+import { interrupted, RunError } from './run.ts';
 import { IndexError, Sandbox } from './sandbox.ts';
 import type { RepoRow, Status, Store } from './store.ts';
+
+/** やり直しても変わらないので、画面では、やり直すボタンを出さない */
+export const NOT_RUST = '直下に Cargo.toml がないため（正確な索引は Rust だけ）';
+const STOPPED = '途中で止められました';
 
 export type Indexer = Pick<Sandbox, 'index'>;
 export type IngestOptions = {
@@ -39,12 +43,14 @@ export async function ingest(store: Store, slug: string, o: IngestOptions = {}):
     to({ sha: await repo.head() });
   } catch (e) {
     if (!(e instanceof RunError)) throw e;
-    to({ status: 'failed', error: 'リポジトリを取得できませんでした。URL と、公開されているかを確かめてください' });
+    to({ status: 'failed', error: interrupted() ? STOPPED : 'リポジトリを取得できませんでした。URL と、公開されているかを確かめてください' });
     return { row, detail: e.stderr };
   }
 
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'yomi-'));
   try {
+    // ほかの言語なら、コンテナを用意するまでもない
+    if (!o.indexer && !(await repo.tree(row.sha)).some((f) => f.path === 'Cargo.toml')) throw new IndexError('fetching', NOT_RUST);
     const scip = path.join(tmp, 'index.scip'), db = store.indexFile(row);
     await (o.indexer ?? new Sandbox()).index(repo.archive(row.sha), scip, (status) => to({ status }));
     await mkdir(path.dirname(db), { recursive: true });
@@ -54,7 +60,7 @@ export async function ingest(store: Store, slug: string, o: IngestOptions = {}):
     return { row, stats };
   } catch (e) {
     const known = e instanceof IndexError;
-    to({ status: 'fallback', error: known ? e.message : '索引を読み込めませんでした' });
+    to({ status: 'fallback', error: interrupted() ? STOPPED : known ? e.message : '索引を読み込めませんでした' });
     return { row, detail: known ? e.detail : String((e as Error).stack ?? e) };
   } finally {
     await rm(tmp, { recursive: true, force: true });

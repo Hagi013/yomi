@@ -51,7 +51,38 @@ const MIGRATIONS = [
     resolved_at TEXT,
     created_at TEXT NOT NULL
   )`,
+  `-- リポジトリごとの、最後に読んでいた所
+  CREATE TABLE position (
+    repo_id INTEGER PRIMARY KEY REFERENCES repo(id),
+    path TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    label TEXT NOT NULL,           -- いた関数など
+    at TEXT NOT NULL
+  );
+  -- 頼まれたか、動いている取り込み。終わったら消す
+  CREATE TABLE job (
+    slug TEXT PRIMARY KEY,
+    force INTEGER NOT NULL DEFAULT 0,
+    tries INTEGER NOT NULL DEFAULT 0,
+    pid INTEGER,                   -- 動かしているプロセス。待っている間は空
+    beat_at TEXT,                  -- 動いていることを、ときどき書く
+    created_at TEXT NOT NULL
+  )`,
 ];
+
+export type Job = { slug: string; force: number; tries: number; pid: number | null; beat_at: string | null; created_at: string };
+export class Busy extends Error {}
+
+/** そのプロセスがまだ動いているか。番号は使い回されるので、最近の知らせがあるかも見る */
+function alive(j: Job): boolean {
+  if (!j.pid || !j.beat_at || Date.now() - Date.parse(j.beat_at) > 5 * 60_000) return false;
+  try {
+    process.kill(j.pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
 
 /** 消してはいけないほうの DB。索引は別のファイルに分け、いつでも作り直せるようにする */
 export class Store {
@@ -88,6 +119,49 @@ export class Store {
     this.db.prepare(`UPDATE repo SET ${keys.map((k) => `${k} = @${k}`).join(', ')} WHERE id = @id`).run({ ...v, id });
     return this.get(id);
   }
+  /* ───────── 取り込みの順番待ち ───────── */
+  jobs(): (Job & { running: boolean })[] {
+    return this.db.prepare<[], Job>('SELECT * FROM job ORDER BY created_at, slug').all().map((j) => ({ ...j, running: alive(j) }));
+  }
+  nextJob(): Job | undefined {
+    return this.jobs().find((j) => !j.running);
+  }
+  /** 取り込みを頼む。もう済んでいるか、頼んであれば何もしない */
+  request(slug: string): RepoRow {
+    return this.db.transaction(() => {
+      const row = this.find(slug), job = this.jobs().some((j) => j.slug === slug);
+      if (row && (job || row.status === 'ready')) return row;
+      if (!job) this.db.prepare('INSERT INTO job (slug, created_at) VALUES (?, ?)').run(slug, new Date().toISOString());
+      return this.start(slug);
+    })();
+  }
+  /** 取り込みを始める。ほかのプロセスが動かしていたら断る */
+  claim(slug: string, force: boolean): void {
+    this.db.transaction(() => {
+      const j = this.jobs().find((x) => x.slug === slug), now = new Date().toISOString();
+      if (j?.running && j.pid !== process.pid) throw new Busy(`${slug} は、いま取り込んでいます`);
+      this.db
+        .prepare(`INSERT INTO job (slug, force, tries, pid, beat_at, created_at) VALUES (@slug, @force, 1, @pid, @now, @now)
+          ON CONFLICT (slug) DO UPDATE SET force = max(force, excluded.force), tries = tries + 1, pid = excluded.pid, beat_at = excluded.beat_at`)
+        .run({ slug, force: force ? 1 : 0, pid: process.pid, now });
+    }).immediate();
+  }
+  beat(slug: string) {
+    this.db.prepare('UPDATE job SET beat_at = ? WHERE slug = ? AND pid = ?').run(new Date().toISOString(), slug, process.pid);
+  }
+  /** 途中で手放す。again なら、失敗した回数に数えない */
+  release(slug: string, pid: number | null, again = false) {
+    this.db.prepare('UPDATE job SET pid = NULL, tries = max(0, tries - ?) WHERE slug = ? AND (pid IS NULL OR pid = ?)').run(again ? 1 : 0, slug, pid);
+  }
+  finish(slug: string) {
+    this.db.prepare('DELETE FROM job WHERE slug = ?').run(slug);
+  }
+  giveUp(slug: string, error: string) {
+    this.finish(slug);
+    const r = this.find(slug);
+    if (r) this.set(r.id, { status: r.sha ? 'fallback' : 'failed', error });
+  }
+
   private get(id: number): RepoRow {
     return this.db.prepare<[number], RepoRow>('SELECT * FROM repo WHERE id = ?').get(id)!;
   }

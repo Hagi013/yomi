@@ -20,6 +20,26 @@ export class Log {
     };
   }
 
+  /** 判定していない予想と、解決していない疑問の数 */
+  counts(repoId: number): { open: number; questions: number } {
+    return this.db
+      .prepare<[number, number], { open: number; questions: number }>(
+        `SELECT (SELECT count(*) FROM prediction p JOIN anchor a ON a.id = p.anchor_id WHERE a.repo_id = ? AND p.verdict IS NULL) AS open,
+                (SELECT count(*) FROM note n JOIN anchor a ON a.id = n.anchor_id WHERE a.repo_id = ? AND n.kind = 'question' AND n.resolved_at IS NULL) AS questions`,
+      )
+      .get(repoId, repoId)!;
+  }
+
+  /** 最後に読んでいた所 */
+  position(repoId: number): { path: string; line: number; label: string; at: string } | null {
+    return this.db.prepare<[number], { path: string; line: number; label: string; at: string }>('SELECT path, line, label, at FROM position WHERE repo_id = ?').get(repoId) ?? null;
+  }
+  setPosition(at: Anchor, label: string) {
+    this.db
+      .prepare('INSERT INTO position (repo_id, path, line, label, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (repo_id) DO UPDATE SET path = excluded.path, line = excluded.line, label = excluded.label, at = excluded.at')
+      .run(at.repo, at.path, at.line, label, now());
+  }
+
   /** 答え合わせを待っている予想。同時に1つだけ */
   active(): Prediction | null {
     const r = this.db.prepare<[], Row>(`${PREDICTIONS} WHERE p.verdict IS NULL AND p.parked = 0`).get();

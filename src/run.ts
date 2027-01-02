@@ -13,6 +13,8 @@ export type RunOptions = {
   /** 時間切れや上限超えのときに、追加で行う後始末（コンテナを止めるなど） */
   onKill?: () => void;
   env?: NodeJS.ProcessEnv;
+  /** 後始末。interrupt のあとでも動かし、途中で止めない */
+  cleanup?: boolean;
 };
 
 export class RunError extends Error {
@@ -20,16 +22,26 @@ export class RunError extends Error {
     message: string,
     readonly code: number | null,
     readonly stderr: string,
-    readonly reason: 'exit' | 'timeout' | 'too_big' | 'spawn',
+    readonly reason: 'exit' | 'timeout' | 'too_big' | 'spawn' | 'stopped',
   ) {
     super(message);
   }
 }
 
+const live = new Set<() => void>();
+let halted = false;
+/** 動いているコマンドを全部止め、新しいものも（後始末のほかは）始めない */
+export function interrupt() {
+  halted = true;
+  for (const kill of [...live]) kill();
+}
+export const interrupted = () => halted;
+
 const TAIL = 8000;
 
 /** コマンドを実行する。シェルは通さない */
 export function run(cmd: string, args: string[], o: RunOptions = {}): Promise<Buffer> {
+  if (halted && !o.cleanup) return Promise.reject(new RunError(`${cmd} は動かしませんでした（止めている途中）`, null, '', 'stopped'));
   return new Promise((resolve, reject) => {
     const p = spawn(cmd, args, { stdio: [o.input ? 'pipe' : 'ignore', 'pipe', 'pipe'], env: o.env ?? process.env });
     const chunks: Buffer[] = [];
@@ -43,6 +55,8 @@ export function run(cmd: string, args: string[], o: RunOptions = {}): Promise<Bu
       o.onKill?.();
       p.kill('SIGKILL');
     };
+    const halt = () => kill('stopped');
+    if (!o.cleanup) live.add(halt);
     const timer = o.timeoutMs ? setTimeout(() => kill('timeout'), o.timeoutMs) : undefined;
 
     p.stdout!.on('data', (b: Buffer) => {
@@ -64,15 +78,17 @@ export function run(cmd: string, args: string[], o: RunOptions = {}): Promise<Bu
       o.input.pipe(p.stdin!);
     }
     p.on('error', (e) => {
+      live.delete(halt);
       clearTimeout(timer);
       file?.destroy();
       reject(new RunError(`${cmd} を実行できません: ${e.message}`, null, err, 'spawn'));
     });
     p.on('close', (code) => {
+      live.delete(halt);
       clearTimeout(timer);
       const done = () => {
         if (code === 0 && reason === 'exit') return resolve(Buffer.concat(chunks));
-        const why = { exit: `終了コード ${code}`, timeout: '時間切れ', too_big: '出力が大きすぎます', spawn: '' }[reason];
+        const why = { exit: `終了コード ${code}`, timeout: '時間切れ', too_big: '出力が大きすぎます', spawn: '', stopped: '途中で止めた' }[reason];
         reject(new RunError(`${cmd} ${args[0] ?? ''} が失敗しました（${why}）`, code, err, reason));
       };
       if (file) file.end(done);

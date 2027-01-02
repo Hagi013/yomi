@@ -6,7 +6,7 @@ import { overlay, owner } from '../src/reader.ts';
 import { IndexError } from '../src/sandbox.ts';
 import { createServer } from '../src/server.ts';
 import { Store } from '../src/store.ts';
-import type { CodeRes, DefRes, FileRes, Mark, RefsRes, RepoRes } from '../src/types.ts';
+import type { CodeRes, DefRes, FileRes, Mark, RefsRes, RepoRes, SearchRes } from '../src/types.ts';
 import { gitRepo, tmp } from './fixture.ts';
 import { scip, type Doc, type Occ } from './scip-writer.ts';
 
@@ -90,10 +90,19 @@ describe('コードを返す', () => {
     expect(cut(1)).toEqual(['c://! 説明']);
     expect(cut(4)).toEqual(['c:/* 複数行の']);
     expect(cut(5)).toEqual(['c:       コメント */']);
-    expect(cut(6)).toEqual(['k:fn', 'd:step', 'k:self', 'k:let', 's:"🚀和"', 'd:s', 'n:len', 'k:self', 'n:step', 'n:make']);
+    expect(cut(6)).toEqual(['k:fn', 'd:step', 'k:self', 'k:let', 'g:s', 's:"🚀和"', 'd:s', 'n:len', 'k:self', 'n:step', 'n:make']);
   });
 
-  it('Rust 以外は色分けせず、一度に返す行数に上限がある', async () => {
+  it('名前の種類を、索引から色分けに渡す。ローカル変数には付けない', async () => {
+    const c = await api<CodeRes>('code', { path: 'src/a.rs', from: 1, to: 99 });
+    const cut = (n: number) => Object.fromEntries(c.lines[n - 1]!.marks.map(([a, z, , tok]) => [c.lines[n - 1]!.text.slice(a, z), tok ?? '']));
+    expect(cut(1)).toEqual({ '//! 説明': 'o' });
+    expect(cut(2)).toMatchObject({ struct: '', Sock: 't' });
+    expect(cut(6)).toMatchObject({ step: 'f', len: 'f', s: '', self: 'u', make: 'f' });
+    expect(cut(9)).toMatchObject({ hidden: 'm', Go: 't' });
+  });
+
+  it('知らない種類のファイルは色分けせず、一度に返す行数に上限がある', async () => {
     expect((await api<CodeRes>('code', { path: 'README.md', from: 1, to: 5 })).lines).toEqual([{ text: '# "x" fn', marks: [] }]);
     expect((await api<CodeRes>('code', { path: 'src/a.rs', from: 100, to: 200 })).lines).toEqual([]);
   });
@@ -134,8 +143,10 @@ describe('定義と使用箇所', () => {
     expect(await api<DefRes>('def', col('src/a.rs', 6, 'len'))).toMatchObject({ kind: 'external', items: [{ external: { crate: 'core', url: 'https://doc.rust-lang.org/core/?search=len' }, defs: [] }] });
     expect(await api<DefRes>('def', col('src/a.rs', 9, 'hidden'))).toMatchObject({ kind: 'none', reason: 'not_in_index' });
     expect(await api<DefRes>('def', col('src/a.rs', 6, 'make'))).toMatchObject({ kind: 'none', reason: 'no_definition' });
-    expect(await api<DefRes>('def', col('src/off.rs', 1, 'off'))).toMatchObject({ kind: 'none', reason: 'file_not_indexed' });
-    expect(await api<DefRes>('def', col('src/a.rs', 6, 'step'), 2)).toMatchObject({ kind: 'none', reason: 'no_index' });
+    // 索引にないものは、文字の一致で探し、推定だと分かるように返す
+    expect(await api<DefRes>('def', col('src/off.rs', 1, 'off'))).toMatchObject({ kind: 'guess', reason: 'file_not_indexed', items: [{ here: true }] });
+    expect(await api<DefRes>('def', col('src/b.rs', 4, 'step'), 2)).toMatchObject({ kind: 'guess', reason: 'no_index', items: [{ defs: [{ path: 'src/a.rs', line: 6 }] }] });
+    expect(await api<DefRes>('def', col('src/a.rs', 9, 'hidden'), 2)).toMatchObject({ kind: 'none', reason: 'no_index' });
   });
 
   it('使用箇所は、読んでいるファイルを先に、行ごとに1つずつ返す', async () => {
@@ -145,10 +156,53 @@ describe('定義と使用箇所', () => {
   });
 });
 
+describe('探す', () => {
+  const hits = async (type: string, q: string, repo = 1) => {
+    const r = await api<SearchRes>('search', { type, q }, repo);
+    return r.hits.map((h) => (h.line ? `${h.path}:${h.line}` : h.path));
+  };
+  it('名前は、完全に一致するものを先に出す。持ち主も書ける', async () => {
+    expect(await api<SearchRes>('search', { type: 'symbol', q: 'step' })).toMatchObject({ guess: false, more: false, hits: [{ path: 'src/a.rs', line: 6, label: 'impl Sock › step', text: 'fn step(&self)' }] });
+    expect(await hits('symbol', 'sock')).toEqual(['src/a.rs:2']);
+    expect(await hits('symbol', 'Sock::st')).toEqual(['src/a.rs:6']);
+    expect(await hits('symbol', 'Nope::st')).toEqual([]);
+    expect(await hits('symbol', '%')).toEqual([]);
+  });
+  it('索引がなければ、定義らしい行から探し、推定だと伝える', async () => {
+    expect(await api<SearchRes>('search', { type: 'symbol', q: 'ste' }, 2)).toMatchObject({ guess: true, hits: [{ path: 'src/a.rs', line: 6, label: 'step' }] });
+  });
+  it('ファイルは、空白で区切った全部を含むもの。中身は、大文字を打ったときだけ区別する', async () => {
+    expect(await hits('file', 'src b')).toEqual(['src/b.rs']);
+    expect(await hits('file', 'readme')).toEqual(['README.md']);
+    expect(await hits('text', 'SOCK')).toEqual([]);
+    expect(await hits('text', 'use crate::s')).toEqual(['src/b.rs:1']);
+    expect(await hits('text', '-e')).toEqual([]);
+    expect(await hits('text', '"🚀和"')).toEqual(['src/a.rs:6']);
+  });
+  it('おかしな指定は断る', async () => {
+    expect(await api('search', { type: 'x', q: 'a' })).toMatchObject({ status: 400 });
+    expect(await api('search', { type: 'text', q: 'a\nb' })).toMatchObject({ status: 400 });
+    expect(await api('search', { type: 'text' })).toMatchObject({ status: 400 });
+  });
+});
+
+describe('続きの位置', () => {
+  const post = (b: unknown) => fetch(`${base}/api/repos/1/position`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) });
+  it('最後に読んでいた所を、いた関数と一緒に覚える', async () => {
+    const resume = async () => ((await (await fetch(`${base}/api/repos`)).json()) as RepoRes[])[0]!.resume;
+    expect(await resume()).toBeNull();
+    expect((await post({ path: 'src/a.rs', line: 2 })).status).toBe(200);
+    expect((await post({ path: 'src/b.rs', line: 4 })).status).toBe(200);
+    expect(await resume()).toMatchObject({ path: 'src/b.rs', line: 4, label: 'fn other' });
+    expect((await post({ path: 'src/none.rs', line: 1 })).status).toBe(404);
+    expect((await post({ path: 'src/b.rs', line: 999 })).status).toBe(404);
+  });
+});
+
 describe('サーバー', () => {
   it('索引がなくても読める', async () => {
     expect(await (await fetch(`${base}/api/repos`)).json() as RepoRes[]).toMatchObject([{ slug: 'demo/good', status: 'ready' }, { slug: 'demo/bad', status: 'fallback', error: '時間切れになりました' }]);
-    expect((await api<CodeRes>('code', { path: 'src/a.rs', from: 2, to: 2 }, 2)).lines[0]!.marks).toEqual([[0, 6, 'k']]);
+    expect((await api<CodeRes>('code', { path: 'src/a.rs', from: 2, to: 2 }, 2)).lines[0]!.marks).toEqual([[0, 6, 'k'], [7, 11, 'g', 't']]);
   });
 
   it('おかしな指定は、理由を付けて断る', async () => {
