@@ -3,13 +3,14 @@ import { existsSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough, type Readable } from 'node:stream';
-import { run } from './run.ts';
+import { run, RunError } from './run.ts';
 
+export class BadSlug extends Error {}
 /** owner/repo か GitHub の URL から、owner/repo を取り出す */
 export function parseSlug(input: string): string {
   const s = input.trim().replace(/^https:\/\/github\.com\//, '').replace(/[?#].*$/, '');
   const m = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?(?:\/.*)?$/.exec(s);
-  if (!m || /^\.+$/.test(m[2]!)) throw new Error('GitHub のリポジトリの URL か owner/repo を指定してください');
+  if (!m || /^\.+$/.test(m[2]!)) throw new BadSlug('GitHub のリポジトリの URL か owner/repo を指定してください');
   return `${m[1]}/${m[2]}`.toLowerCase();
 }
 
@@ -66,6 +67,25 @@ export class Repo {
 
   show(sha: string, file: string): Promise<Buffer> {
     return this.git(['cat-file', 'blob', `${sha}:${file}`], 20_000_000);
+  }
+
+  /** 文字の一致で探す。word なら単語として一致するものだけ */
+  async grep(sha: string, text: string, o: { word?: boolean; ignoreCase?: boolean } = {}): Promise<{ path: string; line: number; text: string }[]> {
+    let out: Buffer;
+    try {
+      out = await run('git', [...SAFE, '-C', this.dir, 'grep', '-n', '-z', '-I', '-F', '--no-color', ...(o.word ? ['-w'] : []), ...(o.ignoreCase ? ['-i'] : []), '-e', text, sha], { maxBytes: 20_000_000, timeoutMs: 20_000 });
+    } catch (e) {
+      // 見つからないときの終了コードは 1
+      if (e instanceof RunError && e.reason === 'exit' && e.code === 1) return [];
+      throw e;
+    }
+    const r: { path: string; line: number; text: string }[] = [];
+    for (const row of out.toString('utf8').split('\n')) {
+      const m = /^[0-9a-f]{40,64}:([^\0]+)\0(\d+)[\0:]([\s\S]*)$/.exec(row);
+      // 1行に固めたファイルは、探しても読めないので外す
+      if (m && m[3]!.length <= 1000) r.push({ path: m[1]!, line: Number(m[2]), text: m[3]! });
+    }
+    return r;
   }
 
   /** コミットの中身を tar で流す */

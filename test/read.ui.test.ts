@@ -30,7 +30,7 @@ for (let k = 0; k < N; k++) {
 const lineOf = (k: number) => k * 10 + 1;
 const small = 'pub fn g(s: &str) {}\n';
 
-const store = new Store(tmp()), server = createServer(store, path.resolve('dist'));
+const store = new Store(tmp()), server = createServer(store, path.resolve('dist'), { queue: { add: (slug) => store.request(slug) } });
 let base = '', browser: Browser, page: Page;
 const errors: string[] = [];
 
@@ -330,6 +330,99 @@ describe('読む画面', { timeout: 120_000 }, () => {
     await page.tap('text=消す');
     await page.tap('text=本当に消す');
     await page.waitForSelector(`[data-l="${line}"]:not([data-m])`);
+  });
+
+  it('名前の種類ごとに色が違い、自分で決めた名前は地の色のまま', async () => {
+    await open('src/big.rs', lineOf(3) + 4);
+    const color = (line: number, css: string) => page.evaluate(([n, c]) => getComputedStyle(document.querySelector(`[data-l="${n}"] ${c}`)!).color, [line, css] as const);
+    const f = await color(lineOf(3) + 4, 'b'), k = await color(lineOf(3), '.k'), s = await color(lineOf(3) + 5, '.s'), c = await color(lineOf(3) + 1, '.c');
+    const ink = await page.evaluate(() => getComputedStyle(document.body).color);
+    expect(new Set([f, k, s, c, ink]).size).toBe(5);
+    expect(await page.evaluate((n) => getComputedStyle(document.querySelector(`[data-l="${n}"] b`)!).color, lineOf(3) + 7)).toBe(ink);
+  });
+
+  it('索引にない名前は、推定と断って、ここに開ける', async () => {
+    await open('src/big.rs', lineOf(3) + 7);
+    await page.tap(`[data-l="${lineOf(3) + 7}"] b`);
+    await page.waitForSelector('#sheet .guess');
+    expect(await page.innerText('#sheet')).toContain('推定');
+    await page.tap('text=ここに開く');
+    await page.waitForSelector(`.sec [data-s="${lineOf(3) + 2}"].hit`);
+    expect(errors).toEqual([]);
+  });
+
+  it('名前を探して飛び、戻ると、探していた所に戻る', async () => {
+    await open('src/big.rs', 5);
+    await page.tap('text=探す');
+    // すぐ打てるように、初めから当たっている
+    await page.waitForFunction(() => document.activeElement?.id === 'q');
+    expect(await page.evaluate(() => parseFloat(getComputedStyle(document.querySelector('#q')!).fontSize))).toBeGreaterThanOrEqual(16);
+    await page.fill('#q', 'f10');
+    await page.waitForSelector('.hitrow >> nth=10');
+    expect(await page.innerText('.hitrow >> nth=0')).toContain('src/big.rs：101');
+    await page.evaluate(() => scrollTo(0, 400));
+    await page.waitForTimeout(250);
+    const y = await page.evaluate(() => scrollY);
+    await page.locator('.hitrow').nth(8).tap();
+    await page.waitForSelector('.ln.hit');
+    await page.tap('text=戻る');
+    await page.waitForSelector('.hitrow');
+    await page.waitForTimeout(200);
+    expect(await page.inputValue('#q')).toBe('f10');
+    expect(Math.abs((await page.evaluate(() => scrollY)) - y)).toBeLessThanOrEqual(2);
+    // 種類を変える
+    await page.tap('text=ファイル');
+    await page.fill('#q', 'g.rs');
+    await page.waitForFunction(() => document.querySelectorAll('.hitrow').length === 2);
+    await page.tap('text=中身');
+    await page.fill('#q', '🚀🚀"; g(s)'); // 正規表現の記号や絵文字が入っていても探せる
+    await page.waitForSelector('.hfile');
+    expect(await page.innerText('.hitrow mark')).toBe('🚀🚀"; g(s)');
+    await page.fill('#q', '<b>ない</b>');
+    await page.waitForSelector('text=どこにもありません');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0);
+    expect(errors).toEqual([]);
+  });
+
+  it('開いたら1タップで続きに戻れる', async () => {
+    await open('src/big.rs', lineOf(600) + 4);
+    await page.evaluate(() => scrollBy(0, 300));
+    await page.waitForTimeout(300);
+    const line = Number(/^(\d+) \//m.exec(await page.innerText('.ctx'))![1]);
+    expect(line).toBeGreaterThan(lineOf(600) + 4);
+    await page.goto('about:blank');
+    await page.goto(base);
+    await page.waitForSelector('.resume');
+    expect(await page.innerText('.resume')).toContain(`big.rs：${line}`);
+    await page.tap('.resume');
+    await page.waitForSelector(`[data-l="${line}"].hit`);
+    expect(errors).toEqual([]);
+  });
+
+  it('スマホから取り込みを頼める。様子が進んでも、打ちかけの文字は消えない', async () => {
+    await page.goto(base);
+    await page.waitForSelector('#url');
+    await page.fill('#url', 'https://example.com/x');
+    await page.tap('text=取り込む >> nth=-1');
+    await page.waitForSelector('text=GitHub のリポジトリの URL か');
+    expect(await page.inputValue('#url')).toBe('https://example.com/x');
+    await page.fill('#url', 'https://github.com/demo/new');
+    await page.tap('.add .btn');
+    await page.waitForSelector('text=順番を待っています');
+    expect(await page.inputValue('#url')).toBe('');
+    await page.fill('#url', 'つぎ');
+    const r = store.find('demo/new')!;
+    store.claim('demo/new', false);
+    store.set(r.id, { status: 'indexing' });
+    await page.waitForSelector('text=索引を作っています');
+    store.finish('demo/new');
+    store.set(r.id, { status: 'failed', error: '取得できません<b>' });
+    await page.waitForSelector('text=取り込めませんでした：取得できません<b>');
+    expect(await page.inputValue('#url')).toBe('つぎ');
+    await page.tap('text=もう一度取り込む');
+    await page.waitForSelector('text=順番を待っています');
+    store.finish('demo/new');
+    await page.waitForSelector('text=途中で止まりました');
   });
 
   it('空のファイル、ないファイル、つながらないときに、何が起きたか分かる', async () => {

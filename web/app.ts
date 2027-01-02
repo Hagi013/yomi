@@ -1,26 +1,29 @@
-import type { Anchor, CodeRes, Confidence, DefItem, DefRes, FileRes, NoteKind, Place, Prediction, PredictionKind, RefsRes, RepoRes, TreeRes, Verdict } from '../src/types.ts';
-import { ApiError, get, message } from './api.ts';
-import { CodeView, esc, type Spot } from './code.ts';
+import type { Anchor, CodeRes, Confidence, DefItem, DefRes, FileRes, NoteKind, Place, Prediction, PredictionKind, RefsRes, RepoRes, SearchRes, SearchType, TreeRes, Verdict } from '../src/types.ts';
+import { ApiError, get, leave, message, send } from './api.ts';
+import { CodeView, esc, paintHTML, type Spot } from './code.ts';
 import { CONF, type Filter, FILTERS, HINT, journal, KIND, logHTML, NOTE, noteHTML, predictionHTML, VERDICT } from './journal.ts';
+import { addHTML, homeHTML, moving } from './home.ts';
 import { firstRange, Section, sectionOf, type Target } from './section.ts';
+import { hitsHTML, SEARCH, SEARCH_HINT } from './search.ts';
 
 const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector<T>(s)!;
 const bar = $('#bar'), main = $('#main'), sheet = $('#sheet'), pred = $('#pred');
 
 /* ───────── 場所（URL と履歴） ───────── */
-type Loc = { slug?: string; dir?: string; path?: string; line?: number; log?: Filter };
+type Loc = { slug?: string; dir?: string; path?: string; line?: number; log?: Filter; find?: SearchType; q?: string };
 /** 履歴に残すもの。depth は、アプリの中で何回進んだか */
-type Hist = { depth: number; spot?: Spot; hit?: number };
+type Hist = { depth: number; spot?: Spot; hit?: number; /** コード以外の画面の、スクロール位置 */ y?: number };
 
 const enc = (p: string) => p.split('/').map(encodeURIComponent).join('/');
 function toHash(l: Loc): string {
   if (!l.slug) return '#/';
   if (l.path) return `#/${l.slug}/f/${enc(l.path)}${l.line ? `:${l.line}` : ''}`;
+  if (l.find) return `#/${l.slug}/s/${l.find}/${encodeURIComponent(l.q ?? '')}`;
   if (l.log) return `#/${l.slug}/n/${l.log}`;
   return `#/${l.slug}/d/${enc(l.dir ?? '')}`;
 }
 function fromHash(h: string): Loc {
-  const m = /^#\/([^/]+\/[^/]+)(?:\/([fdn])\/(.*))?$/.exec(h);
+  const m = /^#\/([^/]+\/[^/]+)(?:\/([fdns])\/(.*))?$/.exec(h);
   if (!m) return {};
   let rest = m[3] ?? '';
   try {
@@ -29,6 +32,10 @@ function fromHash(h: string): Loc {
     return { slug: m[1] };
   }
   if (m[2] === 'n') return { slug: m[1], log: rest in FILTERS ? (rest as Filter) : 'all' };
+  if (m[2] === 's') {
+    const i = rest.indexOf('/'), k = rest.slice(0, i);
+    return { slug: m[1], find: k in SEARCH ? (k as SearchType) : 'symbol', q: rest.slice(i + 1) };
+  }
   if (m[2] !== 'f') return { slug: m[1], dir: rest };
   const n = /^(.*):(\d{1,7})$/.exec(rest);
   return n ? { slug: m[1], path: n[1], line: Number(n[2]) } : { slug: m[1], path: rest };
@@ -42,7 +49,7 @@ let hit = 0;
 
 /** いまの見え方を、履歴に書いておく */
 function remember() {
-  if (view) hist = { ...hist, spot: view.spot(), hit };
+  hist = view ? { ...hist, spot: view.spot(), hit } : { ...hist, y: scrollY };
   history.replaceState(hist, '');
 }
 
@@ -66,7 +73,21 @@ addEventListener('scroll', () => {
   const t = turn;
   settle = window.setTimeout(() => { if (t === turn && !busy) remember(); }, 120);
 }, { passive: true });
-addEventListener('pagehide', () => remember());
+addEventListener('pagehide', () => { remember(); keep(); });
+// iPhone では、アプリを切り替えたときに pagehide が来ないことがある
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') keep(); else if (!fromHash(location.hash).slug) void render(); });
+
+/* 最後に読んでいた所。別の端末からでも続きを開けるように、サーバーに置く */
+let reading: { repo: number; path: string; line: number } | null = null;
+let kept = '', keepTimer = 0;
+function keep() {
+  clearTimeout(keepTimer);
+  if (!reading) return;
+  const k = JSON.stringify(reading);
+  if (k === kept) return;
+  kept = k;
+  leave(`/repos/${reading.repo}/position`, { path: reading.path, line: reading.line });
+}
 
 /* ───────── 画面 ───────── */
 let repos: RepoRes[] = [];
@@ -101,16 +122,19 @@ function code(repo: number, path: string, from: number, to: number): Promise<Cod
 
 async function render() {
   const t = ++turn, l = fromHash(location.hash), h = hist;
+  clearTimeout(poll);
   busy = true;
   document.body.classList.add('loading');
   try {
     if (l.slug && l.path) await renderFile(l.slug, l.path, l.line ?? 0, h, t);
     else {
+      keep();
       dropView();
-      if (l.slug && l.log) await renderLog(l.slug, l.log, t);
+      if (l.slug && l.find) await renderSearch(l.slug, l.find, l.q ?? '', t);
+      else if (l.slug && l.log) await renderLog(l.slug, l.log, t);
       else if (l.slug) await renderDir(l.slug, l.dir ?? '', t);
       else await renderHome(t);
-      if (t === turn) scrollTo(0, 0);
+      if (t === turn) scrollTo(0, h.y ?? 0);
     }
   } catch (e) {
     if (t !== turn) return;
@@ -133,18 +157,84 @@ function dropView() {
 }
 
 function setBar(title: string, sub: string, right = '') {
-  const back = hist.depth > 0 ? '<button class="btn ghost" data-act="back">戻る</button>' : fromHash(location.hash).slug ? '<button class="btn ghost" data-act="home">一覧</button>' : '';
+  const back = hist.depth > 0 ? '<button class="btn ghost" data-act="back">戻る</button>' : fromHash(location.hash).slug ? '<button class="btn ghost" data-act="home">ホーム</button>' : '';
   bar.innerHTML = `<div class="top">${back}<div class="ttl">${esc(title)}</div>${right}</div>${sub}`;
 }
 
+/** 取り込みの間だけ、様子を見に行く */
+let poll = 0;
 async function renderHome(t: number) {
+  setBar('yomi', '');
   repos = await get<RepoRes[]>('/repos');
   if (t !== turn) return;
-  setBar('yomi', '');
-  const st = { cloning: '取得中', fetching: '依存を取得中', indexing: '索引を作成中', ready: '', fallback: 'ジャンプなしで読めます', failed: '取り込めませんでした' };
-  main.innerHTML = repos.length
-    ? `<ul class="list">${repos.map((r) => `<li><button data-act="dir" data-slug="${esc(r.slug)}" data-dir=""${r.sha && r.status !== 'failed' ? '' : ' disabled'}><span class="name">${esc(r.slug)}</span><span class="note">${[r.sha.slice(0, 7), st[r.status], r.status === 'ready' ? '' : r.error ?? ''].filter(Boolean).map(esc).join('　')}</span></button></li>`).join('')}</ul>`
-    : '<p class="msg">まだ何も取り込まれていません。自宅マシンで次を実行してください。</p><p class="msg"><code>npm run add -- smoltcp-rs/smoltcp</code></p>';
+  main.innerHTML = `<div id="home">${homeHTML(repos)}</div>${addHTML(draft.url)}`;
+  watch(t);
+}
+function watch(t: number) {
+  clearTimeout(poll);
+  if (!repos.some(moving)) return;
+  poll = window.setTimeout(async () => {
+    try {
+      const r = await get<RepoRes[]>('/repos');
+      if (t !== turn) return;
+      // 打ちかけの URL を消さないように、一覧だけを描き直す
+      repos = r;
+      $('#home').innerHTML = homeHTML(repos);
+    } catch {}
+    if (t === turn) watch(t);
+  }, 2000);
+}
+async function addRepo(url: string) {
+  if (!url.trim()) return toast('リポジトリの URL を入れてください。');
+  await write(async () => {
+    const r = await send<RepoRes>('POST', '/repos', { url });
+    draft.url = '';
+    (document.activeElement as HTMLElement | null)?.blur();
+    if (r.status === 'ready') toast('もう取り込んであります。');
+    trees.delete(r.id);
+    await render();
+  });
+}
+
+/* ───────── 探す ───────── */
+let finding = 0, findTimer = 0;
+async function renderSearch(slug: string, type: SearchType, q: string, t: number) {
+  setBar('探す', `<div class="sub">${esc(slug)}</div>`);
+  main.innerHTML = `<form class="find" action="#"><input id="q" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" maxlength="200" value="${esc(q)}" placeholder="${SEARCH_HINT[type]}" aria-label="探す言葉">${chips('findType', SEARCH, type)}</form><div id="hits"></div>`;
+  const input = main.querySelector<HTMLInputElement>('#q')!;
+  // キーボードは、タップの処理の中でしか出せない。何かを待つ前に当てる
+  if (!q) input.focus({ preventScroll: true });
+  input.addEventListener('input', () => {
+    clearTimeout(findTimer);
+    findTimer = window.setTimeout(() => find(slug, fromHash(location.hash).find ?? 'symbol', input.value), 200);
+  });
+  await runFind(slug, type, q, t);
+}
+/** 打った言葉は URL に残す。結果から飛んで戻ったときに、同じものを出すため */
+function find(slug: string, type: SearchType, q: string) {
+  if (!fromHash(location.hash).find) return;
+  hist = { depth: hist.depth };
+  history.replaceState(hist, '', toHash({ slug, find: type, q }));
+  void runFind(slug, type, q, turn);
+}
+function findAs(type: SearchType) {
+  const input = main.querySelector<HTMLInputElement>('#q')!;
+  main.querySelectorAll<HTMLElement>('[data-act=findType]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.k === type)));
+  input.placeholder = SEARCH_HINT[type];
+  find(fromHash(location.hash).slug!, type, input.value);
+}
+async function runFind(slug: string, type: SearchType, q: string, t: number) {
+  const n = ++finding, out = main.querySelector<HTMLElement>('#hits')!, ok = () => t === turn && n === finding;
+  if (!q.trim()) return void (out.innerHTML = '');
+  out.classList.add('old');
+  try {
+    const r = await repoOf(slug), x = await get<SearchRes>(`/repos/${r.id}/search`, { type, q });
+    if (ok()) out.innerHTML = hitsHTML(x, slug, q);
+  } catch (e) {
+    if (ok()) out.innerHTML = `<p class="msg">${esc(message(e))}</p>`;
+  } finally {
+    if (ok()) out.classList.remove('old');
+  }
 }
 
 async function renderDir(slug: string, dir: string, t: number) {
@@ -160,10 +250,11 @@ async function renderDir(slug: string, dir: string, t: number) {
     if (i < 0) here.push(rest);
     else dirs.set(rest.slice(0, i), (dirs.get(rest.slice(0, i)) ?? 0) + 1);
   }
-  setBar(dir || slug, '', logButton(slug));
-  main.innerHTML = `${r.status === 'fallback' && !dir ? `<p class="msg">索引を作れなかったので、ジャンプは使えません（${esc(r.error ?? '')}）。</p>` : ''}<ul class="list">${[...dirs].sort().map(([d, n]) => `<li><button data-act="dir" data-slug="${esc(slug)}" data-dir="${esc(pre + d)}"><span class="name">${esc(d)}/</span><span class="note">${n}</span></button></li>`).join('')}${here.sort().map((f) => `<li><button data-act="file" data-slug="${esc(slug)}" data-path="${esc(pre + f)}"><span class="name">${esc(f)}</span></button></li>`).join('')}</ul>`;
+  setBar(dir || slug, '', findButton(slug) + logButton(slug));
+  main.innerHTML = `${r.status === 'fallback' && !dir ? `<p class="msg">索引がないので、ジャンプは文字の一致による推定になります（${esc(r.error ?? '')}）。</p>` : ''}<ul class="list">${[...dirs].sort().map(([d, n]) => `<li><button data-act="dir" data-slug="${esc(slug)}" data-dir="${esc(pre + d)}"><span class="name">${esc(d)}/</span><span class="note">${n}</span></button></li>`).join('')}${here.sort().map((f) => `<li><button data-act="file" data-slug="${esc(slug)}" data-path="${esc(pre + f)}"><span class="name">${esc(f)}</span></button></li>`).join('')}</ul>`;
 }
 
+const findButton = (slug: string) => `<button class="btn ghost" data-act="find" data-slug="${esc(slug)}">探す</button>`;
 const logButton = (slug: string) => `<button class="btn ghost" data-act="log" data-slug="${esc(slug)}">記録</button>`;
 
 async function renderLog(slug: string, f: Filter, t: number) {
@@ -216,7 +307,7 @@ async function renderFile(slug: string, path: string, line: number, h: Hist, t: 
 
 function fileBar(path: string) {
   const i = path.lastIndexOf('/');
-  setBar(path.slice(i + 1), '<div class="ctxrow"><button class="ctx" data-act="ctx"></button><button class="btn ghost all" data-act="secAll" hidden></button></div>', `${logButton(shown!.repo.slug)}<button class="btn ghost" data-act="dir" data-slug="${esc(shown!.repo.slug)}" data-dir="${esc(i < 0 ? '' : path.slice(0, i))}">ファイル</button>`);
+  setBar(path.slice(i + 1), '<div class="ctxrow"><button class="ctx" data-act="ctx"></button><button class="btn ghost all" data-act="secAll" hidden></button></div>', `${findButton(shown!.repo.slug)}${logButton(shown!.repo.slug)}<button class="btn ghost" data-act="dir" data-slug="${esc(shown!.repo.slug)}" data-dir="${esc(i < 0 ? '' : path.slice(0, i))}">ファイル</button>`);
 }
 
 /* ───────── 行の下に開くセクション ───────── */
@@ -282,6 +373,10 @@ function where(line: number) {
   const s = inside.filter((x) => !x.label.startsWith('mod ')).at(-1) ?? inside.at(-1);
   ctx.innerHTML = `<span>${esc(s?.label ?? shown!.path)}</span><span class="num">${line}<span class="tot"> / ${view.lines}</span></span>`;
   ctx.dataset.to = s ? String(s.line) : '';
+  if (busy) return;
+  reading = { repo: shown!.repo.id, path: shown!.path, line };
+  clearTimeout(keepTimer);
+  keepTimer = window.setTimeout(keep, 3000);
 }
 
 /* ───────── 予想とメモの印 ───────── */
@@ -348,7 +443,7 @@ async function write(f: () => Promise<unknown>): Promise<boolean> {
 
 /* ───────── シート ───────── */
 /** 書きかけの文字。シートを閉じても、保存するまで残す */
-const draft = { predict: '', note: '', lesson: '' };
+const draft = { predict: '', note: '', lesson: '', url: '' };
 let evidence: Anchor | null = null;
 /** 定義の一覧ではない、ほかの中身（答え合わせ、予想の詳細）を出しているか */
 let panel = false;
@@ -431,11 +526,18 @@ async function loadRefs(item: DefItem) {
 }
 
 const WHY = {
-  no_index: '索引がないので、定義を探せません。',
-  file_not_indexed: 'このファイルは索引に入っていません。別のOS向けか、無効な設定のコードです。',
-  not_in_index: 'この名前は索引にありません。マクロの中か、無効な設定のコードです。',
+  no_index: '定義が見つかりません。索引がないので、文字の一致で探しました。',
+  file_not_indexed: '定義が見つかりません。このファイルは索引に入っていません（別のOS向けか、無効な設定のコード）。',
+  not_in_index: '定義が見つかりません。この名前は索引にありません（マクロの中か、無効な設定のコード）。',
   no_definition: '定義が見つかりません。マクロが作った名前のことがあります。',
 };
+const GUESS = {
+  no_index: '索引がないので、文字の一致で探しました。',
+  file_not_indexed: 'このファイルは索引にないので、文字の一致で探しました。',
+  not_in_index: 'この名前は索引にないので、文字の一致で探しました。',
+  no_definition: '文字の一致で探しました。',
+};
+const seekBtn = (name: string) => `<button class="btn" data-act="seek" data-q="${esc(name)}">文字で探す</button>`;
 
 /** 中身を入れて出す */
 function put(h: string, y = 0) {
@@ -483,11 +585,11 @@ function drawSheet(top = false) {
   else {
     if (S.names.length > 1) h += `<div class="chips">${S.names.map((n) => `<button data-act="pick" data-col="${n.col}" aria-pressed="${n.col === S!.col}">${esc(n.name)}</button>`).join('')}</div>`;
     if (S.err) h += `<p class="msg">${esc(S.err)}</p>`;
-    else if (def) h += def.items.map((d, i) => itemHTML(d, i, def)).join('') || `<p class="msg">${WHY[def.reason ?? 'not_in_index']}</p>`;
+    else if (def) h += (def.kind === 'guess' ? `<p class="guess"><b>推定</b>${GUESS[def.reason ?? 'not_in_index']}違う場所のことがあります。</p>` : '') + def.items.map((d, i) => itemHTML(d, i, def)).join('') || `<p class="msg">${WHY[def.reason ?? 'not_in_index']}</p>`;
     else if (S.col >= 0) h += '<p class="msg">探しています…</p>';
     else if (!S.names.length && /\.rs$/.test(S.path) && !view!.file.indexed && S.path === shown!.path) h += `<p class="msg">${shown!.repo.status === 'ready' ? WHY.file_not_indexed : WHY.no_index}</p>`;
     // 定義が見つかった名前では、予想とメモは定義のボタンと並べる
-    if (!def?.items.length) h += `<div class="btns">${predictBtn(-1, false)}<button class="btn" data-act="noteForm">メモ</button></div>`;
+    if (!def?.items.length) h += `<div class="btns">${predictBtn(-1, false)}<button class="btn" data-act="noteForm">メモ</button>${def && S.name ? seekBtn(S.name) : ''}</div>`;
     const on = journal.on(shown!.repo.id, S);
     if (on.predictions.length + on.notes.length) h += `<h2 class="group">この行の記録</h2>${on.predictions.map((p) => predictionHTML(p, shown!.repo.slug, false)).join('')}${on.notes.map((n) => noteHTML(n, shown!.repo.slug, false)).join('')}`;
   }
@@ -500,10 +602,10 @@ const predictBtn = (i: number, opens: boolean) => `<button class="btn strong" da
 function itemHTML(d: DefItem, i: number, all: DefRes): string {
   let h = '<section class="item">';
   if (d.owner) h += `<div class="own">${esc(d.owner)}</div>`;
-  h += `<pre class="sig">${esc(d.signature || d.name)}</pre>`;
+  h += `<pre class="sig">${paintHTML(d.signature)}</pre>`;
   // 説明は答えそのものなので、先に自分で考えられるように畳んでおく
   if (d.doc) h += `<details><summary>説明を読む</summary><div class="doc">${esc(d.doc.length > 1500 ? `${d.doc.slice(0, 1500)}…` : d.doc)}</div></details>`;
-  const uses = d.refs ? `<button class="btn" data-act="refs" data-i="${i}">使用箇所 ${d.refs}</button>` : '', note = i === 0 ? '<button class="btn" data-act="noteForm">メモ</button>' : '';
+  const uses = d.refs ? `<button class="btn" data-act="refs" data-i="${i}">使用箇所 ${d.refs}</button>` : all.kind === 'guess' ? seekBtn(d.name) : '', note = i === 0 ? '<button class="btn" data-act="noteForm">メモ</button>' : '';
   if (d.defs.length > 1) {
     h += `<p class="msg">定義の候補が ${d.defs.length} 件あります。</p>${placesHTML(d.defs, false, i)}<div class="btns">${predictBtn(i, false)}${uses}${note}</div>`;
   } else if (d.defs[0]) {
@@ -571,6 +673,12 @@ function onClick(e: Event) {
   switch (d.act) {
     case 'back': return history.back();
     case 'home': return go({});
+    case 'find': return go({ slug: d.slug!, find: 'symbol', q: '' });
+    case 'seek': return go({ slug: shown!.repo.slug, find: 'text', q: d.q! });
+    case 'findType': return findAs(d.k as SearchType);
+    case 'add': return void addRepo(main.querySelector<HTMLInputElement>('#url')!.value);
+    case 'again': return void addRepo(d.slug!);
+    case 'logOpen': return go({ slug: d.slug!, log: d.f as Filter });
     case 'retry': return void render();
     case 'dir': return go({ slug: d.slug!, dir: d.dir! });
     case 'file': return go({ slug: d.slug!, path: d.path! });
@@ -717,6 +825,10 @@ function redraw() {
   if (l.slug && l.log) main.innerHTML = logHTML(logNow(), l.slug, l.log);
 }
 
+main.addEventListener('input', (e) => {
+  const t = e.target as HTMLInputElement;
+  if (t.id === 'url') draft.url = t.value;
+});
 sheet.addEventListener('input', (e) => {
   const t = e.target as HTMLTextAreaElement, k = t.dataset.draft as keyof typeof draft | undefined;
   if (k) draft[k] = t.value;
@@ -733,6 +845,11 @@ vv?.addEventListener('scroll', lift);
 
 // document にまとめて付けると、WebKit（iPhone のブラウザ）が、ボタン以外へのタップをクリックとみなさないことがある
 for (const el of [bar, main, sheet, pred]) el.addEventListener('click', onClick);
+main.addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (fromHash(location.hash).slug) return (document.activeElement as HTMLElement | null)?.blur();
+  void addRepo(main.querySelector<HTMLInputElement>('#url')!.value);
+});
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (S || panel) return closeSheet();

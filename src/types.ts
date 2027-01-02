@@ -1,11 +1,27 @@
 /** サーバーと画面で共有する型 */
 
-export type RepoRes = { id: number; slug: string; sha: string; status: 'cloning' | 'fetching' | 'indexing' | 'ready' | 'fallback' | 'failed'; error: string | null };
+export type RepoRes = {
+  id: number; slug: string; sha: string; status: 'cloning' | 'fetching' | 'indexing' | 'ready' | 'fallback' | 'failed'; error: string | null;
+  /** 取り込みの様子。wait:順番待ち run:動いている stopped:途中で止まったまま */
+  job: 'wait' | 'run' | 'stopped' | null;
+  /** やり直す意味があるか */
+  retry: boolean;
+  /** 最後に読んでいた所 */
+  resume: { path: string; line: number; label: string; at: string } | null;
+  /** 判定していない予想と、解決していない疑問の数 */
+  open: number; questions: number;
+};
 export type TreeRes = { files: string[] };
 
-/** 行の中の範囲 [先頭, 末尾の次, 種類]。c:コメント s:文字列 k:予約語 n:タップできる名前 d:定義の名前 */
-export type Mark = [number, number, 'c' | 's' | 'k' | 'n' | 'd'];
-export type CodeRes = { from: number; total: number; lines: { text: string; marks: Mark[] }[] };
+/** t:型 f:関数 m:マクロ v:定数・値 p:フィールド q:モジュール l:ライフタイム a:属性 o:説明のコメント k:予約語 u:self */
+export type Tok = 't' | 'f' | 'm' | 'v' | 'p' | 'q' | 'l' | 'a' | 'o' | 'k' | 'u';
+/**
+ * 行の中の範囲 [先頭, 末尾の次, 種類, 色分け]。
+ * c:コメント s:文字列 k:予約語 x:そのほか n:タップできる名前 d:定義の名前 g:索引にないがタップできる名前（推定で探す）
+ */
+export type Mark = [from: number, to: number, cls: 'c' | 's' | 'k' | 'x' | 'n' | 'd' | 'g', tok?: Tok];
+export type Line = { text: string; marks: Mark[] };
+export type CodeRes = { from: number; total: number; lines: Line[] };
 
 /** 名前の付いた範囲（関数や構造体）。いる場所の表示に使う */
 export type Scope = { label: string; line: number; from: number; to: number };
@@ -17,7 +33,7 @@ export type Place = {
   body?: [from: number, to: number];
 };
 export type DefItem = {
-  symbol: string; name: string; kind: string; owner: string; signature: string; doc: string;
+  symbol: string; name: string; kind: string; owner: string; signature: Line[]; doc: string;
   /** 使用箇所の行数 */
   refs: number;
   /** タップしたところが定義そのもの */
@@ -25,8 +41,13 @@ export type DefItem = {
   defs: Place[];
   external: { crate: string; url: string } | null;
 };
-export type DefRes = { kind: 'exact' | 'external' | 'none'; reason?: 'no_index' | 'file_not_indexed' | 'not_in_index' | 'no_definition'; items: DefItem[] };
+/** guess は、文字の一致で見つけたもの。違うかもしれないので、画面でもそう伝える */
+export type DefRes = { kind: 'exact' | 'external' | 'guess' | 'none'; reason?: 'no_index' | 'file_not_indexed' | 'not_in_index' | 'no_definition'; items: DefItem[] };
 export type RefsRes = { places: Place[]; next: number | null };
+
+export type SearchType = 'symbol' | 'file' | 'text';
+export type Hit = { path: string; line: number; text: string; /** 持ち主と名前、または種類 */ label: string };
+export type SearchRes = { type: SearchType; hits: Hit[]; more: boolean; /** 索引がなく、行の形だけで探した */ guess: boolean };
 
 /** コードの1か所。text は、その行の本文 */
 export type Anchor = { repo: number; path: string; line: number; text: string };

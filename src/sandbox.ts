@@ -3,7 +3,8 @@ import type { Readable } from 'node:stream';
 import { run, RunError } from './run.ts';
 
 export const IMAGE = process.env.YOMI_IMAGE ?? 'yomi-indexer';
-const LABEL = 'dev.yomi.job';
+/** 動かしているプロセスの番号を値にして付ける。いきなり落ちたときに、残りを探して消すため */
+const JOB = 'dev.yomi.job', LABEL = `${JOB}=${process.pid}`;
 const MIN = 60_000;
 
 /** ネットワークの isolated（ホストにも届かせない）が使える版 */
@@ -29,7 +30,15 @@ export class IndexError extends Error {
 }
 
 const docker = (args: string[], o?: Parameters<typeof run>[2]) => run('docker', args, o);
-const quiet = (args: string[]) => docker(args, { timeoutMs: MIN }).catch(() => undefined);
+const quiet = (args: string[]) => docker(args, { timeoutMs: MIN, cleanup: true }).catch(() => undefined);
+
+/** 片付ける間もなく落ちたプロセスが残したものを消す */
+export async function sweep(pid: number): Promise<void> {
+  for (const [list, remove] of [[['ps', '-aq'], ['rm', '-f']], [['network', 'ls', '-q'], ['network', 'rm']], [['volume', 'ls', '-q'], ['volume', 'rm', '-f']]] as const) {
+    const ids = (await quiet([...list, '--filter', `label=${JOB}=${pid}`]))?.toString().split('\n').filter(Boolean) ?? [];
+    if (ids.length) await quiet([...remove, ...ids]);
+  }
+}
 
 /** すべてのコンテナに付ける制限。ホストのファイルは一切渡さない */
 export function hardened(l: Pick<Limits, 'memory' | 'cpus'>): string[] {

@@ -5,7 +5,11 @@ import { gzipSync } from 'node:zlib';
 import { Conflict, Invalid, Log, Missing } from './log.ts';
 import { NotFound, Reader, Unreadable } from './reader.ts';
 import type { RepoRow, Store } from './store.ts';
-import type { ActiveRes, Anchor, LogRes, RepoRes, TreeRes } from './types.ts';
+import { BadSlug, parseSlug } from './git.ts';
+import { NOT_RUST } from './ingest.ts';
+import type { Queue } from './jobs.ts';
+import { RunError } from './run.ts';
+import type { ActiveRes, Anchor, LogRes, RepoRes, SearchRes, SearchType, TreeRes } from './types.ts';
 
 const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };
 const HEADERS = {
@@ -66,7 +70,7 @@ function loadStatic(dir: string): Map<string, { type: string; body: Buffer }> {
   return m;
 }
 
-export function createServer(store: Store, distDir: string, version = 'dev'): http.Server {
+export function createServer(store: Store, distDir: string, { version = 'dev', queue }: { version?: string; queue?: Queue } = {}): http.Server {
   const files = loadStatic(distDir), log = new Log(store.db);
   const readers = new Map<string, Reader>();
 
@@ -82,7 +86,15 @@ export function createServer(store: Store, distDir: string, version = 'dev'): ht
     return r;
   };
 
-  const res = (r: RepoRow): RepoRes => ({ id: r.id, slug: r.slug, sha: r.sha, status: r.status, error: r.error });
+  const res = (r: RepoRow, jobs = store.jobs()): RepoRes => {
+    const j = jobs.find((x) => x.slug === r.slug), moving = r.status === 'cloning' || r.status === 'fetching' || r.status === 'indexing';
+    const retry = !j && r.status !== 'ready' && r.error !== NOT_RUST;
+    return { id: r.id, slug: r.slug, sha: r.sha, status: r.status, error: r.error, job: j ? (j.running ? 'run' : 'wait') : moving ? 'stopped' : null, retry, resume: log.position(r.id), ...log.counts(r.id) };
+  };
+  const all = () => {
+    const jobs = store.jobs();
+    return store.list().map((r) => res(r, jobs));
+  };
 
   const repo = (id: number): RepoRow => {
     const row = store.list().find((r) => r.id === id);
@@ -96,8 +108,18 @@ export function createServer(store: Store, distDir: string, version = 'dev'): ht
     return reader(repo(id)).anchor(a.path, a.line as number);
   };
 
-  /** 予想とメモを書く */
+  /** 取り込みを頼む。予想とメモ、読んでいる所を書く */
   async function write(method: string, p: string, b: Record<string, unknown>): Promise<unknown> {
+    if (p === '/api/repos' && method === 'POST' && queue) {
+      if (typeof b.url !== 'string' || b.url.length > 500) throw new BadRequest('URL を指定してください');
+      return res(queue.add(parseSlug(b.url)));
+    }
+    const pos = /^\/api\/repos\/(\d{1,9})\/position$/.exec(p);
+    if (pos && method === 'POST') {
+      const at = await anchor(Number(pos[1]), b);
+      log.setPosition(at, await reader(repo(at.repo)).labelAt(at.path, at.line));
+      return {};
+    }
     const add = /^\/api\/repos\/(\d{1,9})\/(predictions|notes)$/.exec(p);
     if (add && method === 'POST') {
       const at = await anchor(Number(add[1]), b.at);
@@ -116,11 +138,11 @@ export function createServer(store: Store, distDir: string, version = 'dev'): ht
   }
 
   async function api(p: string, q: URLSearchParams): Promise<unknown> {
-    if (p === '/api/repos') return store.list().map(res);
+    if (p === '/api/repos') return all();
     // デプロイのときに、新しい版が画面もデータも読めているかを確かめる
     if (p === '/api/health') return { ok: files.has('/index.html') && store.list().length >= 0, version };
     if (p === '/api/active') return { active: log.active() } satisfies ActiveRes;
-    const m = /^\/api\/repos\/(\d{1,9})(?:\/(tree|file|code|def|refs|log))?$/.exec(p);
+    const m = /^\/api\/repos\/(\d{1,9})(?:\/(tree|file|code|def|refs|search|log))?$/.exec(p);
     const row = m && store.list().find((r) => r.id === Number(m[1]));
     if (!row) throw new NotFound('見つかりません');
     if (!m[2]) return res(row);
@@ -142,6 +164,17 @@ export function createServer(store: Store, distDir: string, version = 'dev'): ht
       case 'file': return r.file(str('path'));
       case 'code': return r.code(str('path'), int('from', 1), int('to', 1));
       case 'def': return r.def(str('path'), int('line', 1), int('col', 0));
+      case 'search': {
+        const type = str('type'), text = str('q');
+        if (!['symbol', 'file', 'text'].includes(type)) throw new BadRequest('type が正しくありません');
+        if (text.length > 200 || /[\0\n\r]/.test(text)) throw new BadRequest('探す言葉が長すぎます');
+        try {
+          return (await r.search(type as SearchType, text)) satisfies SearchRes;
+        } catch (e) {
+          if (e instanceof RunError && (e.reason === 'too_big' || e.reason === 'timeout')) throw new BadRequest('多すぎて探しきれません。もう少し長い言葉にしてください');
+          throw e;
+        }
+      }
       default: return r.refs(str('symbol'), q.get('near') ?? '', int('cursor', 0, 0));
     }
   }
@@ -168,7 +201,7 @@ export function createServer(store: Store, distDir: string, version = 'dev'): ht
       if (f) return send(200, f.type, f.body, url.pathname.startsWith('/assets/') ? { 'cache-control': 'public, max-age=31536000, immutable' } : {});
       return send(404, 'text/plain; charset=utf-8', files.size ? '見つかりません' : '画面がまだありません。npm run build を実行してください');
     } catch (e) {
-      if (e instanceof BadRequest || e instanceof Invalid) return json(400, { error: e.message });
+      if (e instanceof BadRequest || e instanceof Invalid || e instanceof BadSlug) return json(400, { error: e.message });
       if (e instanceof Forbidden) return json(403, { error: e.message });
       if (e instanceof Conflict) return json(409, { error: e.message });
       if (e instanceof NotFound || e instanceof Missing) return json(404, { error: e.message });

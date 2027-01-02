@@ -1,4 +1,4 @@
-import type { CodeRes, FileRes, Mark } from '../src/types.ts';
+import type { CodeRes, FileRes, Line, Mark } from '../src/types.ts';
 
 const CHUNK = 200;
 /** 画面の外でも、この距離までは先に読み込んでおく */
@@ -237,15 +237,29 @@ const HANG = 2;
 const breaks = (s: string) =>
   s.split(/(->|=>|::|[([{](?![)\]}])|\.(?=[A-Za-z_]))/).map((t, i) => (i % 2 === 0 ? esc(t) : t === '.' ? '<wbr>.' : t[1] === '>' ? `<u>${esc(t)}</u>` : `${t}<wbr>`)).join('');
 
+const paintOf = (cls: string, tok?: string) => (tok ? `${cls} t-${tok}` : cls);
+/** 署名など、タップしない短いコード */
+export const paintHTML = (lines: Line[]): string =>
+  lines.map((l) => {
+    let h = '', at = 0;
+    for (const [a, z, cls, tok] of l.marks) {
+      h += `${esc(l.text.slice(at, a))}<i class="${paintOf(cls, tok)}">${esc(l.text.slice(a, z))}</i>`;
+      at = z;
+    }
+    return h + esc(l.text.slice(at));
+  }).join('\n');
+
 /** key は行番号を入れる属性。セクションの中の行は s にして、本文の行と区別する */
 export function lineHTML(text: string, marks: Mark[], n: number, key: 'l' | 's' = 'l'): string {
   // 字下げは空白ではなく余白で出す。空白のままだと、長い行が字下げの直後で折れてしまう
   const lead = /^\s*/.exec(text)![0];
   let h = '', at = lead.length;
-  for (const [a, z, cls] of marks) {
-    if (a < at) continue;
-    const name = cls === 'n' || cls === 'd', t = text.slice(a, z);
-    h += breaks(text.slice(at, a)) + (name ? `<b class="${cls}" data-c="${a}">${esc(t)}</b>` : `<i class="${cls}">${breaks(t)}</i>`);
+  for (const [a0, z, cls, tok] of marks) {
+    // 何行にもわたるコメントなどは行の頭から始まるので、字下げのぶんを除く
+    const a = Math.max(a0, at);
+    if (a >= z) continue;
+    const name = cls === 'n' || cls === 'd' || cls === 'g', t = text.slice(a, z);
+    h += breaks(text.slice(at, a)) + (name ? `<b class="${paintOf(cls, tok)}" data-c="${a}">${esc(t)}</b>` : `<i class="${paintOf(cls, tok)}">${breaks(t)}</i>`);
     at = z;
   }
   return `<div class="ln" data-${key}="${n}" style="--i:${lead.replace(/\t/g, '    ').length}">${h + breaks(text.slice(at)) || ' '}</div>`;

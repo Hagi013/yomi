@@ -97,7 +97,7 @@ rehearse() {
   tmp=$(mktemp -d)
   mkdir "$tmp/data"
   [ -z "$copy" ] || cp "$copy" "$tmp/data/yomi.db"
-  (cd "$dir" && exec env PORT=0 HOST=127.0.0.1 YOMI_DATA="$tmp/data" node --import tsx src/main.ts) > "$tmp/log" 2>&1 &
+  (cd "$dir" && exec env PORT=0 HOST=127.0.0.1 YOMI_NO_JOBS=1 YOMI_DATA="$tmp/data" node --import tsx src/main.ts) > "$tmp/log" 2>&1 &
   pid=$!
   for _ in $(seq 50); do
     at=$(grep -oE 'http://127\.0\.0\.1:[0-9]+' "$tmp/log" | head -1 || true)

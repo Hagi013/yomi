@@ -22,6 +22,16 @@ echo '--- 取り込んで、予想を1つ残す'
 make add REPO=smoltcp-rs/smoltcp
 curl -fsS -H 'content-type: application/json' -d '{"at":{"path":"src/lib.rs","line":1},"kind":"what","body":"残るはず","confidence":"high"}' "$URL/api/repos/1/predictions" >/dev/null
 
+echo '--- 画面から取り込みを頼み、途中で起動し直しても、最後まで終わる'
+state() { curl -fsS "$URL/api/repos/2" | node -pe 'const r = JSON.parse(require("fs").readFileSync(0)); `${r.status} ${r.job} ${r.error}`'; }
+curl -fsS -H 'content-type: application/json' -d '{"url":"https://github.com/tokio-rs/mio"}' "$URL/api/repos" >/dev/null
+for _ in $(seq 100); do [[ $(state) != 'indexing run'* ]] || break; sleep 0.2; done
+[[ $(state) == 'indexing run'* ]] || { echo "NG：取り込みが始まらない（$(state)）" >&2; exit 1; }
+make restart
+for _ in $(seq 180); do [[ $(state) == *' run '* || $(state) == *' wait '* ]] || break; sleep 1; done
+expect "$(state)" 'ready null null' '再起動をまたいで、取り込みが終わった'
+expect "$(docker ps -q --filter label=dev.yomi.job | wc -l)" 0 '取り込みのコンテナが残っていない'
+
 echo '--- 読み続けながら、新しい版を出す'
 ( n=0; bad=0; while [ ! -e /tmp/stop ]; do n=$((n+1)); curl -fs --max-time 20 "$URL/api/repos/1/code?path=src/lib.rs&from=1&to=50" >/dev/null || bad=$((bad+1)); done; echo "$n $bad" > /tmp/result ) &
 load=$!

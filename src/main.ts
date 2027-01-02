@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
+import { Jobs } from './jobs.ts';
 import { createServer } from './server.ts';
 import { Store } from './store.ts';
 
@@ -15,7 +16,8 @@ const version = (() => {
 })();
 
 const store = new Store(process.env.YOMI_DATA ?? 'data');
-const server = createServer(store, path.join(ROOT, 'dist'), version);
+const jobs = new Jobs(store, ROOT);
+const server = createServer(store, path.join(ROOT, 'dist'), { version, queue: jobs });
 
 // systemd が待ち受けを持っているとき（yomi.socket）は、3番で渡されたものを使う。
 // こちらが入れ替わる間も、来た通信は systemd の側で待つので、切れない
@@ -25,6 +27,8 @@ delete process.env.LISTEN_PID;
 const ready = () => {
   const a = server.address() as AddressInfo;
   console.log(`http://${a.address}:${a.port}（${version}）`);
+  // 途中だった取り込みの続き。デプロイ前の試運転（データの写しで動かす）ではやらない
+  if (!process.env.YOMI_NO_JOBS) jobs.pump();
 };
 if (given) server.listen({ fd: 3 }, ready);
 else server.listen(Number(process.env.PORT ?? 8790), process.env.HOST ?? '127.0.0.1', ready);
@@ -41,7 +45,8 @@ function stop(signal: string) {
     console.error('終わらない処理があるので、打ち切ります');
     server.closeAllConnections();
   }, 10_000);
-  server.close(() => {
+  const closed = new Promise<void>((ok) => server.close(() => ok()));
+  void Promise.all([closed, jobs.stop()]).then(() => {
     clearInterval(idle);
     clearTimeout(limit);
     store.close();
