@@ -144,7 +144,7 @@ switch() {
     return
   fi
   sudo journalctl -u yomi.service -n 20 --no-pager >&2 || true
-  [ -n "$old" ] && [ "$old" != "$sha" ] || die "$sha が起動しません"
+  if [ -z "$old" ] || [ "$old" = "$sha" ]; then die "$sha が起動しません"; fi
   warn "$sha が起動しないので、$old に戻します"
   point current "$old"
   restart_to "$old" || die "$old にも戻せませんでした。make logs で確かめてください"
@@ -203,7 +203,7 @@ rollback() {
   flock -n 9 || die 'ほかのデプロイが動いています'
   local to
   to=$(release_of previous)
-  [ -n "$to" ] && [ -f "$BASE/releases/$to/RELEASE" ] || die '戻せる版がありません'
+  if [ -z "$to" ] || [ ! -f "$BASE/releases/$to/RELEASE" ]; then die '戻せる版がありません'; fi
   switch "$to"
 }
 

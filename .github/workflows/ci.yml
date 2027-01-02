@@ -74,7 +74,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: shellcheck deploy/*.sh || ! command -v shellcheck
+      - run: shellcheck --severity=warning deploy/*.sh
       - run: ./deploy/e2e.sh
       - if: failure()
         run: sudo journalctl -u yomi.service -u yomi.socket -n 80 --no-pager
