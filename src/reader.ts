@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { Repo } from './git.ts';
 import { KEYWORDS, PRIMITIVES, scan } from './rust.ts';
 import type { RepoRow, Store } from './store.ts';
-import type { CodeRes, DefItem, DefRes, FileRes, Mark, Place, RefsRes, Scope } from './types.ts';
+import type { Anchor, CodeRes, DefItem, DefRes, FileRes, Mark, Place, RefsRes, Scope } from './types.ts';
 
 export class NotFound extends Error {}
 /** 読めるが、画面には出せないファイル */
@@ -52,6 +52,13 @@ export class Reader {
     p.catch(() => this.cache.delete(path));
     if (this.cache.size > 80) this.cache.delete(this.cache.keys().next().value!);
     return p;
+  }
+
+  /** 予想やメモを付ける場所。行の本文は、画面からではなく、コミットから取る */
+  async anchor(path: string, line: number): Promise<Anchor> {
+    const s = await this.source(path);
+    if (line < 1 || line > s.lines.length) throw new NotFound('その行はありません');
+    return { repo: this.row.id, path, line, text: s.lines[line - 1]!.trim().slice(0, 500) };
   }
 
   async file(path: string): Promise<FileRes> {

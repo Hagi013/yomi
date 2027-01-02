@@ -29,13 +29,13 @@ export const sectionOf = (el: Element): Section | null => {
 export class Section {
   readonly el = document.createElement('section');
   private readonly body: HTMLElement;
-  private readonly lines: HTMLElement;
+  readonly lines: HTMLElement;
   private from = 0;
   private to = 0;
   private total = Infinity;
   private busy = false;
 
-  constructor(readonly at: Target, private readonly load: Load, private readonly onError: (e: unknown) => void) {
+  constructor(readonly at: Target, private readonly load: Load, private readonly onError: (e: unknown) => void, private readonly onFill: (s: Section) => void) {
     this.el.className = 'sec';
     this.el.innerHTML = `<div class="sechead"><button class="sectog" data-act="secToggle" aria-expanded="true"><span class="tri" aria-hidden="true"></span><span class="sect"><span class="secname">${esc(at.title)}</span><span class="secat">${esc(at.path)}：${at.line}</span></span></button><button class="btn ghost" data-act="secFile">飛ぶ</button><button class="btn ghost x" data-act="secClose" aria-label="このセクションを消す">×</button></div><div class="secbody"><div class="up"></div><div class="seclines"></div><div class="down"></div></div>`;
     this.body = this.el.querySelector('.secbody')!;
@@ -79,6 +79,7 @@ export class Section {
       if (!this.from || above) this.from = c.from;
       if (!above) this.to = c.from + c.lines.length - 1;
       this.edges();
+      this.onFill(this);
     } catch (e) {
       this.onError(e);
     } finally {

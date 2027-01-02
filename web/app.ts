@@ -1,28 +1,14 @@
-import type { CodeRes, DefItem, DefRes, FileRes, Place, RefsRes, RepoRes, TreeRes } from '../src/types.ts';
+import type { Anchor, CodeRes, Confidence, DefItem, DefRes, FileRes, NoteKind, Place, Prediction, PredictionKind, RefsRes, RepoRes, TreeRes, Verdict } from '../src/types.ts';
+import { ApiError, get, message } from './api.ts';
 import { CodeView, esc, type Spot } from './code.ts';
+import { CONF, type Filter, FILTERS, HINT, journal, KIND, logHTML, NOTE, noteHTML, predictionHTML, VERDICT } from './journal.ts';
 import { firstRange, Section, sectionOf, type Target } from './section.ts';
 
 const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector<T>(s)!;
-const bar = $('#bar'), main = $('#main'), sheet = $('#sheet');
-
-/* ───────── 通信 ───────── */
-class ApiError extends Error {}
-async function get<T>(p: string, q: Record<string, string | number> = {}): Promise<T> {
-  const s = new URLSearchParams(Object.entries(q).map(([k, v]) => [k, String(v)])).toString();
-  let r: Response;
-  try {
-    r = await fetch(`/api${p}${s ? `?${s}` : ''}`);
-  } catch {
-    throw new ApiError('自宅のサーバーにつながりません。Tailscale とサーバーを確かめてください。');
-  }
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new ApiError(j.error ?? 'うまく読み込めませんでした。');
-  return j as T;
-}
-const message = (e: unknown) => (e instanceof ApiError ? e.message : 'うまく表示できませんでした。');
+const bar = $('#bar'), main = $('#main'), sheet = $('#sheet'), pred = $('#pred');
 
 /* ───────── 場所（URL と履歴） ───────── */
-type Loc = { slug?: string; dir?: string; path?: string; line?: number };
+type Loc = { slug?: string; dir?: string; path?: string; line?: number; log?: Filter };
 /** 履歴に残すもの。depth は、アプリの中で何回進んだか */
 type Hist = { depth: number; spot?: Spot; hit?: number };
 
@@ -30,10 +16,11 @@ const enc = (p: string) => p.split('/').map(encodeURIComponent).join('/');
 function toHash(l: Loc): string {
   if (!l.slug) return '#/';
   if (l.path) return `#/${l.slug}/f/${enc(l.path)}${l.line ? `:${l.line}` : ''}`;
+  if (l.log) return `#/${l.slug}/n/${l.log}`;
   return `#/${l.slug}/d/${enc(l.dir ?? '')}`;
 }
 function fromHash(h: string): Loc {
-  const m = /^#\/([^/]+\/[^/]+)(?:\/([fd])\/(.*))?$/.exec(h);
+  const m = /^#\/([^/]+\/[^/]+)(?:\/([fdn])\/(.*))?$/.exec(h);
   if (!m) return {};
   let rest = m[3] ?? '';
   try {
@@ -41,6 +28,7 @@ function fromHash(h: string): Loc {
   } catch {
     return { slug: m[1] };
   }
+  if (m[2] === 'n') return { slug: m[1], log: rest in FILTERS ? (rest as Filter) : 'all' };
   if (m[2] !== 'f') return { slug: m[1], dir: rest };
   const n = /^(.*):(\d{1,7})$/.exec(rest);
   return n ? { slug: m[1], path: n[1], line: Number(n[2]) } : { slug: m[1], path: rest };
@@ -119,7 +107,8 @@ async function render() {
     if (l.slug && l.path) await renderFile(l.slug, l.path, l.line ?? 0, h, t);
     else {
       dropView();
-      if (l.slug) await renderDir(l.slug, l.dir ?? '', t);
+      if (l.slug && l.log) await renderLog(l.slug, l.log, t);
+      else if (l.slug) await renderDir(l.slug, l.dir ?? '', t);
       else await renderHome(t);
       if (t === turn) scrollTo(0, 0);
     }
@@ -171,8 +160,18 @@ async function renderDir(slug: string, dir: string, t: number) {
     if (i < 0) here.push(rest);
     else dirs.set(rest.slice(0, i), (dirs.get(rest.slice(0, i)) ?? 0) + 1);
   }
-  setBar(dir || slug, '');
+  setBar(dir || slug, '', logButton(slug));
   main.innerHTML = `${r.status === 'fallback' && !dir ? `<p class="msg">索引を作れなかったので、ジャンプは使えません（${esc(r.error ?? '')}）。</p>` : ''}<ul class="list">${[...dirs].sort().map(([d, n]) => `<li><button data-act="dir" data-slug="${esc(slug)}" data-dir="${esc(pre + d)}"><span class="name">${esc(d)}/</span><span class="note">${n}</span></button></li>`).join('')}${here.sort().map((f) => `<li><button data-act="file" data-slug="${esc(slug)}" data-path="${esc(pre + f)}"><span class="name">${esc(f)}</span></button></li>`).join('')}</ul>`;
+}
+
+const logButton = (slug: string) => `<button class="btn ghost" data-act="log" data-slug="${esc(slug)}">記録</button>`;
+
+async function renderLog(slug: string, f: Filter, t: number) {
+  const r = await repoOf(slug);
+  await journal.load(r.id);
+  if (t !== turn) return;
+  setBar('記録', '');
+  main.innerHTML = logHTML(journal.of(r.id), slug, f);
 }
 
 const barH = () => bar.getBoundingClientRect().height;
@@ -190,10 +189,14 @@ async function renderFile(slug: string, path: string, line: number, h: Hist, t: 
     if (t !== turn) return;
     dropView();
     shown = { repo: r, path };
+    // 印がなくてもコードは読めるので、待たない
+    void journal.load(r.id).then(decorate, () => {});
     main.innerHTML = '';
     const inserts = opened.get(key) ?? new Map<number, HTMLElement[]>();
     opened.set(key, inserts);
     view = new CodeView(f, (from, to) => get<CodeRes>(`/repos/${r.id}/code`, { path, from, to }), barH, where, (e) => toast(message(e)), inserts);
+    const v = view;
+    v.onFill = (part) => stamp(part, 'l', path);
     main.append(view.el);
     fileBar(path);
     view.start();
@@ -213,7 +216,7 @@ async function renderFile(slug: string, path: string, line: number, h: Hist, t: 
 
 function fileBar(path: string) {
   const i = path.lastIndexOf('/');
-  setBar(path.slice(i + 1), '<div class="ctxrow"><button class="ctx" data-act="ctx"></button><button class="btn ghost all" data-act="secAll" hidden></button></div>', `<button class="btn ghost" data-act="dir" data-slug="${esc(shown!.repo.slug)}" data-dir="${esc(i < 0 ? '' : path.slice(0, i))}">ファイル</button>`);
+  setBar(path.slice(i + 1), '<div class="ctxrow"><button class="ctx" data-act="ctx"></button><button class="btn ghost all" data-act="secAll" hidden></button></div>', `${logButton(shown!.repo.slug)}<button class="btn ghost" data-act="dir" data-slug="${esc(shown!.repo.slug)}" data-dir="${esc(i < 0 ? '' : path.slice(0, i))}">ファイル</button>`);
 }
 
 /* ───────── 行の下に開くセクション ───────── */
@@ -239,7 +242,7 @@ async function openSection(row: HTMLElement, at: Target) {
   if (s) s.open = true;
   else {
     const repo = shown!.repo.id;
-    s = new Section(at, (p, a, z) => code(repo, p, a, z), (e) => toast(message(e)));
+    s = new Section(at, (p, a, z) => code(repo, p, a, z), (e) => toast(message(e)), (x) => stamp(x.lines, 's', x.at.path));
     if (row.dataset.l) view!.insert(Number(row.dataset.l), s.el);
     else (near.at(-1)?.el ?? row).after(s.el);
     await s.start();
@@ -281,7 +284,75 @@ function where(line: number) {
   ctx.dataset.to = s ? String(s.line) : '';
 }
 
+/* ───────── 予想とメモの印 ───────── */
+/** 並びの中の行に、予想やメモの印を付ける。中に開いた別のセクションには触らない */
+function stamp(part: HTMLElement, key: 'l' | 's', path: string) {
+  if (!shown) return;
+  const marks = journal.marks(shown.repo.id, path);
+  for (const e of part.children as HTMLCollectionOf<HTMLElement>) {
+    const m = e.dataset[key] ? marks.get(Number(e.dataset[key])) : undefined;
+    if (m) e.dataset.m = m;
+    else if (e.dataset.m) delete e.dataset.m;
+  }
+}
+function decorate() {
+  if (!view || !shown) return;
+  for (const p of view.el.children as HTMLCollectionOf<HTMLElement>) stamp(p, 'l', shown.path);
+  for (const s of sections()) stamp(s.lines, 's', s.at.path);
+}
+
+/* ───────── 答え合わせ待ちの予想（画面の下） ───────── */
+/** 根拠の行を選んでいるところ */
+let picking = false;
+
+function drawPred() {
+  const p = journal.active;
+  if (!p) picking = false;
+  pred.hidden = !p;
+  document.body.classList.toggle('pred', !!p);
+  document.body.classList.toggle('picking', picking);
+  if (!p) return;
+  pred.innerHTML = picking
+    ? '<div class="ptext ask">根拠になった行をタップ</div><button class="btn" data-act="pickStop">やめる</button>'
+    : `<button class="ptext" data-act="predOpen"><span class="pq">予想（自信 ${CONF[p.confidence]}）${esc(p.name)} ${KIND[p.kind]}</span><span class="pbody">${esc(p.body)}</span></button><button class="btn main" data-act="pickStart">答え合わせ</button>`;
+}
+
+const slugOf = async (repo: number) => {
+  if (!repos.some((r) => r.id === repo)) repos = await get<RepoRes[]>('/repos');
+  return repos.find((r) => r.id === repo)?.slug ?? '';
+};
+async function toPrediction(p: Prediction) {
+  const slug = await slugOf(p.at.repo);
+  if (slug) go({ slug, path: p.at.path, line: p.at.line });
+}
+
+/** 書き込みをまとめて扱う。二重に送らず、失敗したら書いた文字を残したまま伝える */
+let sending = false;
+async function write(f: () => Promise<unknown>): Promise<boolean> {
+  if (sending) return false;
+  sending = true;
+  sheet.classList.add('sending');
+  try {
+    await f();
+    drawPred();
+    decorate();
+    return true;
+  } catch (e) {
+    toast(e instanceof ApiError ? e.message : '保存できませんでした。');
+    return false;
+  } finally {
+    sending = false;
+    sheet.classList.remove('sending');
+  }
+}
+
 /* ───────── シート ───────── */
+/** 書きかけの文字。シートを閉じても、保存するまで残す */
+const draft = { predict: '', note: '', lesson: '' };
+let evidence: Anchor | null = null;
+/** 定義の一覧ではない、ほかの中身（答え合わせ、予想の詳細）を出しているか */
+let panel = false;
+
 type SheetState = {
   /** 押した行の要素と、そのファイル */
   row: HTMLElement; path: string;
@@ -289,14 +360,17 @@ type SheetState = {
   /** その行にあるほかの名前 */
   names: { name: string; col: number }[];
   def?: DefRes; err?: string;
+  /** 書いているところ。item は予想の対象 */
+  form?: { type: 'predict'; kind: PredictionKind; item: DefItem | null } | { type: 'note'; kind: NoteKind };
   refs?: { item: DefItem; places: Place[]; next: number | null; wait: boolean; err?: string };
 };
 let S: SheetState | null = null;
 let from: HTMLElement | null = null;
 
 function closeSheet() {
-  if (!S) return;
+  if (!S && !panel) return;
   S = null;
+  panel = false;
   sheet.hidden = true;
   sheet.innerHTML = '';
   document.body.classList.remove('sheeted');
@@ -307,14 +381,12 @@ function closeSheet() {
 
 function openName(row: HTMLElement, name: HTMLElement | null) {
   const host = sectionOf(row), names = [...row.querySelectorAll<HTMLElement>('b')].map((b) => ({ name: b.textContent!, col: Number(b.dataset.c) }));
-  if (!names.length) {
-    // ファイルごと索引にないときは、押しても何も起きない理由を伝える
-    if (!host && !view!.file.indexed && /\.rs$/.test(shown!.path) && row.textContent!.trim()) toast(shown!.repo.status === 'ready' ? WHY.file_not_indexed : WHY.no_index);
-    return closeSheet();
-  }
+  // 名前のない行（コメントなど）では、メモだけを残せる。シートが出ているときは、閉じるだけにする
+  if (!names.length && (S || panel || !row.textContent!.trim())) return closeSheet();
   const col = name ? Number(name.dataset.c) : names.length === 1 ? names[0]!.col : -1;
   document.querySelectorAll('.on').forEach((n) => n.classList.remove('on'));
   row.classList.add('on');
+  panel = false;
   S = { row, path: host?.at.path ?? shown!.path, line: Number(row.dataset.l ?? row.dataset.s), col, name: names.find((n) => n.col === col)?.name ?? '', names };
   drawSheet(true);
   if (col >= 0) void loadDef(S);
@@ -365,39 +437,80 @@ const WHY = {
   no_definition: '定義が見つかりません。マクロが作った名前のことがあります。',
 };
 
+/** 中身を入れて出す */
+function put(h: string, y = 0) {
+  sheet.innerHTML = h;
+  sheet.hidden = false;
+  document.body.classList.add('sheeted');
+  sheet.scrollTop = y;
+}
+const head = (title: string, back = '') => `<div class="shead"><div class="sname">${esc(title)}</div>${back ? `<button class="btn ghost" data-act="refsBack">${back}</button>` : ''}<button class="btn ghost" data-act="close">閉じる</button></div>`;
+const chips = (act: string, all: Record<string, string>, on: string) => `<div class="chips wrap">${Object.entries(all).map(([k, v]) => `<button data-act="${act}" data-k="${k}" aria-pressed="${k === on}">${v}</button>`).join('')}</div>`;
+
+/** 書くところ。描き直すと文字が消えるので、開くときに1回だけ描く */
+function openForm(form: NonNullable<SheetState['form']>) {
+  const s = S!;
+  s.form = form;
+  const area = (k: keyof typeof draft, hint: string) => `<textarea rows="2" maxlength="2000" data-draft="${k}" placeholder="${hint}" aria-label="${hint}">${esc(draft[k])}</textarea>`;
+  if (form.type === 'predict') {
+    const opens = form.item?.defs.length === 1 && !form.item.here;
+    put(`${head(`${s.name || `${s.line}行目`} を予想`, 'もどる')}${chips('formKind', KIND, form.kind)}${area('predict', HINT[form.kind])}<div class="flabel">自信は？${opens ? '（押すと定義を開きます）' : '（押すと残ります）'}</div><div class="btns three">${Object.entries(CONF).map(([k, v]) => `<button class="btn main" data-act="predict" data-k="${k}">${v}</button>`).join('')}</div>${journal.active ? '<p class="msg">いま答え合わせを待っている予想は、後回しになります。</p>' : ''}`);
+  } else put(`${head(`${s.line}行目にメモ`, 'もどる')}${chips('formKind', NOTE, form.kind)}${area('note', '一言（空でもよい）')}<div class="btns"><button class="btn main" data-act="note">残す</button></div>`);
+  sheet.querySelector('textarea')!.focus({ preventScroll: true });
+  reveal(s.row);
+}
+
+/** 押した行がシートに隠れたら、見える所まで送る */
+function reveal(row: HTMLElement) {
+  const over = row.isConnected ? row.getBoundingClientRect().bottom - sheet.getBoundingClientRect().top + 12 : 0;
+  if (over > 0) scrollBy(0, over);
+}
+
+/** 根拠の行が決まったので、当たり外れを選ぶ */
+function openJudge(at: Anchor) {
+  const p = journal.active!;
+  closeSheet();
+  evidence = at;
+  panel = true;
+  put(`${head('答え合わせ')}<div class="eq">${p.name ? `<b>${esc(p.name)}</b> ` : ''}${KIND[p.kind]}（自信 ${CONF[p.confidence]}）</div><p class="ebody">${esc(p.body)}</p><div class="eloc"><span class="eat">根拠　${esc(at.path)}：${at.line}</span><code>${esc(at.text)}</code></div><div class="btns three">${(['hit', 'partial', 'miss'] as const).map((k) => `<button class="btn" data-act="verdict" data-k="${k}" aria-pressed="false">${VERDICT[k]}</button>`).join('')}</div><div class="why" hidden><textarea rows="2" maxlength="2000" data-draft="lesson" placeholder="何を勘違いしていた？（空でもよい）" aria-label="何を勘違いしていた？">${esc(draft.lesson)}</textarea><div class="btns"><button class="btn main" data-act="judge">残す</button></div></div>`);
+}
+
 function drawSheet(top = false) {
-  if (!S) return;
+  if (!S || S.form) return;
   const y = top ? 0 : sheet.scrollTop, { def, refs } = S;
-  let h = `<div class="shead"><div class="sname">${esc(refs ? `${refs.item.name} の使用箇所` : S.name || `${S.line}行目の名前`)}</div>${refs ? '<button class="btn ghost" data-act="refsBack">定義に戻る</button>' : ''}<button class="btn ghost" data-act="close">閉じる</button></div>`;
+  let h = refs ? head(`${refs.item.name} の使用箇所`, '定義に戻る') : head(S.name || (S.names.length ? `${S.line}行目の名前` : `${S.line}行目`));
   if (refs) h += refsHTML(refs);
   else {
     if (S.names.length > 1) h += `<div class="chips">${S.names.map((n) => `<button data-act="pick" data-col="${n.col}" aria-pressed="${n.col === S!.col}">${esc(n.name)}</button>`).join('')}</div>`;
     if (S.err) h += `<p class="msg">${esc(S.err)}</p>`;
     else if (def) h += def.items.map((d, i) => itemHTML(d, i, def)).join('') || `<p class="msg">${WHY[def.reason ?? 'not_in_index']}</p>`;
     else if (S.col >= 0) h += '<p class="msg">探しています…</p>';
+    else if (!S.names.length && /\.rs$/.test(S.path) && !view!.file.indexed && S.path === shown!.path) h += `<p class="msg">${shown!.repo.status === 'ready' ? WHY.file_not_indexed : WHY.no_index}</p>`;
+    // 定義が見つかった名前では、予想とメモは定義のボタンと並べる
+    if (!def?.items.length) h += `<div class="btns">${predictBtn(-1, false)}<button class="btn" data-act="noteForm">メモ</button></div>`;
+    const on = journal.on(shown!.repo.id, S);
+    if (on.predictions.length + on.notes.length) h += `<h2 class="group">この行の記録</h2>${on.predictions.map((p) => predictionHTML(p, shown!.repo.slug, false)).join('')}${on.notes.map((n) => noteHTML(n, shown!.repo.slug, false)).join('')}`;
   }
-  sheet.innerHTML = h;
-  sheet.hidden = false;
-  document.body.classList.add('sheeted');
-  sheet.scrollTop = y;
-  // タップした行がシートに隠れたら、見える所まで送る
-  const over = S.row.isConnected ? S.row.getBoundingClientRect().bottom - sheet.getBoundingClientRect().top + 12 : 0;
-  if (over > 0 && !refs) scrollBy(0, over);
+  put(h, y);
+  if (!refs) reveal(S.row);
 }
+
+const predictBtn = (i: number, opens: boolean) => `<button class="btn strong" data-act="predictForm" data-i="${i}">${opens ? '予想して開く' : '予想する'}</button>`;
 
 function itemHTML(d: DefItem, i: number, all: DefRes): string {
   let h = '<section class="item">';
   if (d.owner) h += `<div class="own">${esc(d.owner)}</div>`;
   h += `<pre class="sig">${esc(d.signature || d.name)}</pre>`;
-  if (d.doc) h += `<div class="doc">${esc(d.doc.length > 500 ? `${d.doc.slice(0, 500)}…` : d.doc)}</div>`;
-  const uses = d.refs ? `<button class="btn" data-act="refs" data-i="${i}">使用箇所 ${d.refs}</button>` : '';
+  // 説明は答えそのものなので、先に自分で考えられるように畳んでおく
+  if (d.doc) h += `<details><summary>説明を読む</summary><div class="doc">${esc(d.doc.length > 1500 ? `${d.doc.slice(0, 1500)}…` : d.doc)}</div></details>`;
+  const uses = d.refs ? `<button class="btn" data-act="refs" data-i="${i}">使用箇所 ${d.refs}</button>` : '', note = i === 0 ? '<button class="btn" data-act="noteForm">メモ</button>' : '';
   if (d.defs.length > 1) {
-    h += `<p class="msg">定義の候補が ${d.defs.length} 件あります。</p>${placesHTML(d.defs, false, i)}<div class="btns">${uses}</div>`;
+    h += `<p class="msg">定義の候補が ${d.defs.length} 件あります。</p>${placesHTML(d.defs, false, i)}<div class="btns">${predictBtn(i, false)}${uses}${note}</div>`;
   } else if (d.defs[0]) {
     const p = d.defs[0];
-    h += `<div class="btns">${d.here ? '' : `<button class="btn main" data-act="openHere" data-i="${i}" data-n="0">ここに開く</button><button class="btn" data-act="jump" data-path="${esc(p.path)}" data-line="${p.line}">飛ぶ</button>`}${uses}</div><div class="at">${d.here ? 'ここが定義です' : `${esc(p.path === S!.path ? '同じファイル' : p.path)}：${p.line}行`}</div>`;
+    h += `<div class="btns">${d.here ? '' : `<button class="btn main" data-act="openHere" data-i="${i}" data-n="0">ここに開く</button>${predictBtn(i, true)}<button class="btn" data-act="jump" data-path="${esc(p.path)}" data-line="${p.line}">飛ぶ</button>`}${d.here ? predictBtn(i, false) : ''}${uses}${note}</div><div class="at">${d.here ? 'ここが定義です' : `${esc(p.path === S!.path ? '同じファイル' : p.path)}：${p.line}行`}</div>`;
   } else {
-    h += `<p class="msg">${d.external ? `リポジトリの外（${esc(d.external.crate)}）にあります。` : WHY[all.reason ?? 'no_definition']}</p><div class="btns">${d.external ? `<a class="btn main" href="${esc(d.external.url)}" target="_blank" rel="noopener noreferrer">ドキュメントを開く</a>` : ''}${uses}</div>`;
+    h += `<p class="msg">${d.external ? `リポジトリの外（${esc(d.external.crate)}）にあります。` : WHY[all.reason ?? 'no_definition']}</p><div class="btns">${d.external ? `<a class="btn main" href="${esc(d.external.url)}" target="_blank" rel="noopener noreferrer">ドキュメントを開く</a>` : ''}${predictBtn(i, false)}${uses}${note}</div>`;
   }
   return `${h}</section>`;
 }
@@ -446,8 +559,13 @@ function onClick(e: Event) {
   const t = e.target as HTMLElement, b = t.closest<HTMLElement>('[data-act]');
   if (!b) {
     const line = t.closest<HTMLElement>('.ln');
-    if (line && !String(getSelection() ?? '')) openName(line, t.closest('b'));
-    return;
+    if (!line || String(getSelection() ?? '')) return;
+    if (!picking) return openName(line, t.closest('b'));
+    // 根拠を選んでいるところ
+    const text = line.textContent!.trim();
+    if (!text) return;
+    if (journal.active!.at.repo !== shown!.repo.id) return toast('予想したリポジトリの中から選んでください。');
+    return openJudge({ repo: shown!.repo.id, path: sectionOf(line)?.at.path ?? shown!.path, line: Number(line.dataset.l ?? line.dataset.s), text });
   }
   const d = b.dataset;
   switch (d.act) {
@@ -494,18 +612,136 @@ function onClick(e: Event) {
       return void loadDef(S!);
     case 'refs': return void loadRefs(S!.def!.items[Number(d.i)]!);
     case 'more': return void loadRefs(S!.refs!.item);
+    case 'log': return go({ slug: d.slug!, log: 'all' });
+    case 'goto': return go({ slug: d.slug!, path: d.path!, line: Number(d.line) });
+    case 'filter':
+      history.replaceState(hist, '', toHash({ slug: d.slug!, log: d.f as Filter }));
+      return void render();
+    case 'predictForm': return openForm({ type: 'predict', kind: 'what', item: S!.def?.items[Number(d.i)] ?? null });
+    case 'noteForm': return openForm({ type: 'note', kind: S!.names.length ? 'question' : 'got' });
+    case 'formKind': {
+      const f = S!.form!;
+      f.kind = d.k as never;
+      sheet.querySelectorAll('[data-act=formKind]').forEach((x) => x.setAttribute('aria-pressed', String((x as HTMLElement).dataset.k === d.k)));
+      const area = sheet.querySelector('textarea')!;
+      if (f.type === 'predict') area.placeholder = HINT[f.kind];
+      return area.focus({ preventScroll: true });
+    }
+    case 'predict': {
+      const s = S!, f = s.form!, item = f.type === 'predict' ? f.item : null;
+      if (!draft.predict.trim()) {
+        toast('先に、予想を一言書いてください。');
+        return sheet.querySelector('textarea')!.focus({ preventScroll: true });
+      }
+      return void write(() => journal.predict(shown!.repo.id, { at: { path: s.path, line: s.line }, target: item?.symbol ?? '', name: item?.name ?? s.name, kind: f.kind as PredictionKind, body: draft.predict, confidence: d.k as Confidence })).then((ok) => {
+        if (!ok) return;
+        draft.predict = '';
+        picking = false;
+        drawPred();
+        const p = item && !item.here && item.defs.length === 1 ? item.defs[0]! : null;
+        if (p) return openSection(s.row, { ...p, title: p.scope || s.name });
+        closeSheet();
+      });
+    }
+    case 'note': {
+      const s = S!;
+      return void write(() => journal.note(shown!.repo.id, { at: { path: s.path, line: s.line }, target: s.def?.items[0]?.symbol ?? '', kind: s.form!.kind as NoteKind, body: draft.note })).then((ok) => {
+        if (!ok) return;
+        draft.note = '';
+        closeSheet();
+        toast('メモを残しました。');
+      });
+    }
+    case 'predOpen': {
+      const p = journal.active!;
+      closeSheet();
+      panel = true;
+      return put(`${head('答え合わせ待ちの予想')}${predictionHTML(p, '', false)}<div class="btns"><button class="btn" data-act="predGo">予想した行へ</button><button class="btn" data-act="predPark">後回しにする</button><button class="btn" data-act="predDrop">取り下げる</button></div>`);
+    }
+    case 'predGo': return void toPrediction(journal.active!);
+    case 'predPark': return void write(() => journal.park(journal.active!, true)).then((ok) => { if (ok) { closeSheet(); toast('後回しにしました。「記録」の「未判定」から戻せます。'); } });
+    case 'predDrop': return void write(() => journal.judge(journal.active!, 'dropped', null)).then((ok) => { if (ok) closeSheet(); });
+    case 'pickStart':
+      closeSheet();
+      picking = true;
+      drawPred();
+      // コードを開いていないか、別のリポジトリなら、予想した行へ行く
+      if (shown?.repo.id !== journal.active!.at.repo) void toPrediction(journal.active!);
+      return;
+    case 'pickStop':
+      picking = false;
+      return drawPred();
+    case 'verdict': {
+      if (d.k === 'hit') return void judge('hit');
+      sheet.querySelectorAll('[data-act=verdict]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+      sheet.querySelector<HTMLElement>('.why')!.hidden = false;
+      return sheet.querySelector('textarea')!.focus({ preventScroll: true });
+    }
+    case 'judge': return void judge(sheet.querySelector<HTMLElement>('[data-act=verdict][aria-pressed=true]')!.dataset.k as Verdict);
+    case 'resume': return void write(() => journal.park(findPrediction(Number(d.id)), false)).then((ok) => { if (ok) { closeSheet(); void toPrediction(journal.active!); } });
+    case 'resolve': return void write(() => journal.resolve(findNote(Number(d.id)))).then(redraw);
+    case 'noteDel':
+      // 消すと戻せないので、もう一度押してもらう
+      if (!d.sure) {
+        d.sure = '1';
+        b.classList.add('danger');
+        b.textContent = '本当に消す';
+        return;
+      }
+      return void write(() => journal.remove(findNote(Number(d.id)))).then(redraw);
     case 'refsBack':
+      S!.form = undefined;
       S!.refs = undefined;
       return drawSheet(true);
   }
 }
+async function judge(v: Verdict) {
+  const lesson = v === 'hit' ? '' : draft.lesson;
+  if (!(await write(() => journal.judge(journal.active!, v, evidence, lesson)))) return;
+  draft.lesson = '';
+  evidence = null;
+  closeSheet();
+  toast(v === 'hit' ? '当たりとして残しました。' : '残しました。「記録」の「外れ」で見返せます。');
+}
+/** いま見ているリポジトリの記録から探す */
+const logNow = () => {
+  const slug = shown?.repo.slug ?? fromHash(location.hash).slug;
+  return journal.of(repos.find((r) => r.slug === slug)?.id ?? 0);
+};
+const findPrediction = (id: number) => logNow().predictions.find((p) => p.id === id)!;
+const findNote = (id: number) => logNow().notes.find((n) => n.id === id)!;
+/** 記録を変えたあと、出しているほう（シートか一覧）を描き直す */
+function redraw() {
+  if (S) return drawSheet();
+  const l = fromHash(location.hash);
+  if (l.slug && l.log) main.innerHTML = logHTML(logNow(), l.slug, l.log);
+}
+
+sheet.addEventListener('input', (e) => {
+  const t = e.target as HTMLTextAreaElement, k = t.dataset.draft as keyof typeof draft | undefined;
+  if (k) draft[k] = t.value;
+});
+// iPhone ではキーボードが下の要素に重なるので、そのぶん持ち上げる
+const vv = window.visualViewport;
+function lift() {
+  const kb = vv ? Math.max(0, innerHeight - vv.height - vv.offsetTop) : 0;
+  sheet.style.bottom = kb > 80 ? `${kb}px` : '';
+  sheet.style.maxHeight = kb > 80 ? `${vv!.height * 0.8}px` : '';
+}
+vv?.addEventListener('resize', lift);
+vv?.addEventListener('scroll', lift);
+
 // document にまとめて付けると、WebKit（iPhone のブラウザ）が、ボタン以外へのタップをクリックとみなさないことがある
-for (const el of [bar, main, sheet]) el.addEventListener('click', onClick);
+for (const el of [bar, main, sheet, pred]) el.addEventListener('click', onClick);
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeSheet();
+  if (e.key !== 'Escape') return;
+  if (S || panel) return closeSheet();
+  picking = false;
+  drawPred();
 });
 
 history.scrollRestoration = 'manual';
 hist = (history.state as Hist | null) ?? hist;
 history.replaceState(hist, '');
 void render();
+journal.start().then(drawPred, () => {});

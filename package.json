@@ -7,7 +7,7 @@
   },
   "scripts": {
     "build": "vite build",
-    "start": "tsx src/main.ts",
+    "start": "node --import tsx src/main.ts",
     "dev": "vite",
     "image": "docker build -t yomi-indexer container",
     "add": "tsx src/cli.ts add",

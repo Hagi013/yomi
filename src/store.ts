@@ -15,6 +15,42 @@ const MIGRATIONS = [
     created_at TEXT NOT NULL,
     UNIQUE (slug, sha)
   )`,
+  `-- コードの1か所。あとでコミットを更新しても付け直せるよう、行の本文も持つ
+  CREATE TABLE anchor (
+    id INTEGER PRIMARY KEY,
+    repo_id INTEGER NOT NULL REFERENCES repo(id),
+    path TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    symbol_key TEXT,
+    line_text TEXT NOT NULL
+  );
+  CREATE INDEX anchor_repo ON anchor(repo_id);
+  CREATE TABLE prediction (
+    id INTEGER PRIMARY KEY,
+    anchor_id INTEGER NOT NULL REFERENCES anchor(id),
+    target_key TEXT,               -- 予想の対象にしたシンボル
+    target_name TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL CHECK (kind IN ('what','why','break')),
+    body TEXT NOT NULL,
+    confidence TEXT NOT NULL CHECK (confidence IN ('high','mid','low')),
+    parked INTEGER NOT NULL DEFAULT 0,  -- 後回しにした
+    verdict TEXT CHECK (verdict IN ('hit','partial','miss','dropped')),
+    evidence_id INTEGER REFERENCES anchor(id),
+    lesson TEXT,                   -- 外れた理由
+    created_at TEXT NOT NULL,
+    judged_at TEXT,
+    CHECK (verdict IS NULL OR verdict = 'dropped' OR evidence_id IS NOT NULL)
+  );
+  -- 答え合わせを待つ予想は、同時に1つだけ
+  CREATE UNIQUE INDEX prediction_active ON prediction(parked) WHERE verdict IS NULL AND parked = 0;
+  CREATE TABLE note (
+    id INTEGER PRIMARY KEY,
+    anchor_id INTEGER NOT NULL REFERENCES anchor(id),
+    kind TEXT NOT NULL CHECK (kind IN ('got','question','improve')),
+    body TEXT NOT NULL DEFAULT '',
+    resolved_at TEXT,
+    created_at TEXT NOT NULL
+  )`,
 ];
 
 /** 消してはいけないほうの DB。索引は別のファイルに分け、いつでも作り直せるようにする */

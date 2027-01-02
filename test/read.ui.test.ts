@@ -235,6 +235,103 @@ describe('読む画面', { timeout: 120_000 }, () => {
     expect(errors).toEqual([]);
   });
 
+  it('予想して開き、根拠の行で判定すると、外れが記録に残る', async () => {
+    const line = lineOf(500) + 4, a = to(500), b = to(a);
+    await open('src/big.rs', line);
+    await tapName(line, `f${a}`);
+    // 予想を始めてから開くまで、文字入力のほかは2タップ
+    await page.tap('text=予想して開く');
+    await page.tap('[data-act=predict][data-k=high]');
+    await page.waitForSelector('text=先に、予想を一言書いてください');
+    expect(await page.evaluate(() => parseFloat(getComputedStyle(document.querySelector('textarea')!).fontSize))).toBeGreaterThanOrEqual(16);
+    await page.fill('textarea', 'xを返すだけ <b>&');
+    await page.tap('[data-act=predict][data-k=high]');
+    await page.waitForSelector(`.sec [data-s="${lineOf(a)}"].hit`);
+    expect(await page.innerText('#pred')).toContain('xを返すだけ <b>&');
+    expect(await page.getAttribute(`[data-l="${line}"]`, 'data-m')).toBe('open');
+    // 別の場所へ行っても、読み込み直しても残る
+    await page.tap('.sec [data-act=secFile]');
+    await page.waitForSelector(`[data-l="${lineOf(a)}"].hit`);
+    await page.reload();
+    await page.waitForSelector('#pred >> text=xを返すだけ');
+    await page.waitForSelector(`[data-l="${lineOf(a)}"].hit`);
+    // 根拠の行を選ぶあいだは、名前をタップしても定義は出ない
+    await page.tap('text=答え合わせ');
+    await page.waitForSelector('text=根拠になった行をタップ');
+    await page.tap(`[data-l="${lineOf(a) + 4}"] b`);
+    await page.waitForSelector('#sheet >> text=根拠');
+    expect(await page.innerText('#sheet')).toContain(`src/big.rs：${lineOf(a) + 4}`);
+    await page.tap('[data-act=verdict][data-k=miss]');
+    await page.fill('#sheet textarea', `f${b}も呼ぶ`);
+    await page.tap('[data-act=judge]');
+    await page.waitForSelector('#pred', { state: 'hidden' });
+    // 記録から、予想した行へ戻れる
+    await page.tap('text=記録');
+    await page.waitForSelector('.entry');
+    await page.tap('[data-act=filter][data-f=miss]');
+    await page.waitForSelector('text=自信があったのに外れた');
+    expect(await page.innerText('.entry')).toContain(`f${b}も呼ぶ`);
+    await page.tap('.entry [data-act=goto] >> nth=0');
+    await page.waitForSelector(`[data-l="${line}"].hit[data-m=miss]`);
+    await page.tap(`[data-l="${line}"] b`);
+    await page.waitForSelector('#sheet >> text=この行の記録');
+    expect(errors).toEqual([]);
+  });
+
+  it('予想を後回しにして戻せる。当たりなら1タップで終わる', async () => {
+    const line = lineOf(700) + 4;
+    const predict = async (l: number, text: string) => {
+      await open('src/big.rs', l);
+      await page.tap(`[data-l="${l}"] b`);
+      await page.tap('text=予想して開く');
+      await page.fill('textarea', text);
+      await page.tap('[data-act=predict][data-k=low]');
+      await page.waitForSelector(`#pred >> text=${text}`);
+    };
+    await predict(line, 'ひとつめ');
+    await predict(lineOf(701) + 4, 'ふたつめ');
+    await page.goto(`${base}#/demo/big/n/open`);
+    await page.waitForSelector('.entry >> nth=1');
+    expect(await page.locator('.entry').allInnerTexts()).toEqual([expect.stringContaining('ふたつめ'), expect.stringContaining('ひとつめ')]);
+    await page.tap('text=答え合わせに戻す');
+    await page.waitForSelector(`[data-l="${line}"].hit`);
+    await page.waitForSelector('#pred >> text=ひとつめ');
+    await page.tap('#pred >> text=答え合わせ');
+    await page.tap(`[data-l="${line}"]`);
+    await page.tap('[data-act=verdict][data-k=hit]');
+    await page.waitForSelector('#pred', { state: 'hidden' });
+    await page.waitForSelector(`[data-l="${line}"][data-m=note]`);
+    expect(errors).toEqual([]);
+  });
+
+  it('名前のない行にもメモを残せる。保存に失敗しても、書いた文字は消えない', async () => {
+    const line = lineOf(22) + 1;
+    await open('src/big.rs', line);
+    await page.tap(`[data-l="${line}"]`);
+    await page.tap('text=メモ');
+    await page.tap('[data-act=formKind][data-k=question]');
+    await page.fill('textarea', 'ここの説明は本当？');
+    await page.route('**/notes', (r) => r.abort());
+    await page.tap('[data-act=note]');
+    await page.waitForSelector('text=自宅のサーバーにつながりません');
+    expect(await page.inputValue('textarea')).toBe('ここの説明は本当？');
+    await page.tap('text=閉じる');
+    await page.unroute('**/notes');
+    await page.tap(`[data-l="${line}"]`);
+    await page.tap('text=メモ');
+    expect(await page.inputValue('textarea')).toBe('ここの説明は本当？');
+    await page.tap('[data-act=formKind][data-k=question]');
+    await page.tap('[data-act=note]');
+    await page.waitForSelector(`[data-l="${line}"][data-m=ask]`);
+    // 解決すると印が変わる。消すのは2回押してから
+    await page.tap(`[data-l="${line}"]`);
+    await page.tap('text=解決した');
+    await page.waitForSelector(`[data-l="${line}"][data-m=note]`);
+    await page.tap('text=消す');
+    await page.tap('text=本当に消す');
+    await page.waitForSelector(`[data-l="${line}"]:not([data-m])`);
+  });
+
   it('空のファイル、ないファイル、つながらないときに、何が起きたか分かる', async () => {
     await page.goto(`${base}#/demo/big/f/src/empty.rs`);
     await page.waitForSelector('text=空のファイルです');

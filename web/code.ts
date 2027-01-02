@@ -19,6 +19,8 @@ type Part = { el: HTMLElement; from: number; to: number; state: 'empty' | 'loadi
  */
 export class CodeView {
   readonly el = document.createElement('div');
+  /** 行を描いたあとに呼ぶ（印を付けるため） */
+  onFill: (part: HTMLElement) => void = () => {};
   private readonly parts: Part[] = [];
   private readonly cells = { cols: 40, rowH: 20, step: 1 };
   private dead = false;
@@ -182,6 +184,7 @@ export class CodeView {
     this.steady(() => {
       p.el.innerHTML = c.lines.map((l, i) => lineHTML(l.text, l.marks, c.from + i)).join('');
       p.el.style.height = '';
+      this.onFill(p.el);
       p.state = 'ready';
       for (const [n, els] of this.inserts) if (n >= p.from && n <= p.to) this.row(n)?.after(...els);
     });
