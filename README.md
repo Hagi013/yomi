@@ -6,7 +6,7 @@
 
 ## 準備
 
-- Node 22以降
+- Node 22以降（コンパイラは要らない）
 - Docker 28以降（索引作りの隔離に使う）。`docker version --format '{{.Server.Version}}'` で確かめられる
 - コンテナで使えるメモリ4GB以上（tokioの索引作りで2GB強使った）
 
